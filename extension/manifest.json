@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "ChatGPT Local Agent v3",
+  "version": "0.2.0",
+  "description": "Transport v3 bridge between ChatGPT attachments and the local supervisor.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2viRUnpzrDNr0+3Rj/0Ghv0VK/hb9xVw/td15TGYN9e9HXPUqd2bxERih/8wrlJSJnJ7sx64pU16FEHrK7N2cZ2OKCJuqMs9Rvp2Ff/KzRsU7CScMriWGG5KxemHdpig5gPO1OS38UeJ+b2L4o5/6/XtwFYNRyPcK7PEbYG5gmhbFXaPDbhfaNL/Vh6E6t2pvMbUaZUnktEND6HDKBdG9Laf0ZBWPb4lUrY5R0QIHQhDguFtmZjJ5zWjNYu9DNZVaxzvziVoxuiivqnpMY+494Wsgz750ElHuCjduOA2AqzMobYSC/jmBR2fozgkMGkJ7H6+q4HSEb5MDDhcn2ZSpwIDAQAB",
+  "permissions": [
+    "storage",
+    "downloads",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:17372/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*"
+      ],
+      "js": [
+        "chatgpt-adapter.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

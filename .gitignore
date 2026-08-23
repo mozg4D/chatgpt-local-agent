@@ -1,0 +1,30 @@
+﻿# Build output
+**/bin/
+**/obj/
+out/
+artifacts/
+node_modules/
+
+# Local agent runtime/state
+data-v3/
+*.log
+*.tmp
+*.bak
+*.user
+*.suo
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local-only helper scratch
+tools/
+
+# Package/build scratch
+*.zip
+SOURCE_SHA256SUMS.txt
+SERVER_VERIFY.txt
+SERVER_STRESS.txt

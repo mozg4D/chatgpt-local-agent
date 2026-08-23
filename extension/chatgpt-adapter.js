@@ -1,0 +1,200 @@
+(() => {
+  const JOB_RE = /\bcla-job--([A-Za-z0-9][A-Za-z0-9._-]{0,79})\.aijob\b/;
+  const RESULT_RE = /\bcla-result--([A-Za-z0-9][A-Za-z0-9._-]{0,79})\.airesult\b/; // legacy/single-result recovery
+  const DELIVERY_RE = /\bcla-delivery--([A-Za-z0-9][A-Za-z0-9._-]{0,79})\.airesult\b/;
+
+  function isGenerating() {
+    return !!document.querySelector('[data-testid="stop-button"], button[aria-label*="Stop generating" i], button[aria-label="Stop"]');
+  }
+  function composer() {
+    return document.querySelector('#prompt-textarea, div[contenteditable="true"][data-virtualkeyboard="true"], textarea[data-id="root"]');
+  }
+  function composerHasDraft() {
+    const c = composer();
+    if (!c) return false;
+    const text = ('value' in c ? c.value : c.innerText || c.textContent || '').trim();
+    return text.length > 0;
+  }
+  function fileInput() {
+    const inputs = [...document.querySelectorAll('input[type="file"]')];
+    return inputs.find(x => !x.disabled) || null;
+  }
+  function composerRegion() {
+    const c = composer();
+    if (!c) return null;
+    return c.closest('form') || c.parentElement?.parentElement?.parentElement || c.parentElement || null;
+  }
+  function nodeEvidence(n) {
+    if (!(n instanceof Element)) return '';
+    return [
+      n.textContent || '',
+      n.getAttribute('aria-label') || '',
+      n.getAttribute('title') || '',
+      n.getAttribute('download') || '',
+      n.getAttribute('data-testid') || '',
+      n instanceof HTMLAnchorElement ? (n.href || '') : ''
+    ].join(' ');
+  }
+  function fileCardVisible(root, filename) {
+    if (!(root instanceof Element)) return false;
+    // Require attachment-like/clickable DOM evidence rather than accepting arbitrary
+    // plain message text that merely mentions the protocol filename.
+    const selector = 'a,button,[role="button"],[aria-label],[title],[download]';
+    const nodes = [];
+    if (root.matches?.(selector)) nodes.push(root);
+    nodes.push(...root.querySelectorAll(selector));
+    return nodes.some(n => nodeEvidence(n).includes(filename));
+  }
+  function filenameVisibleInComposer(filename) {
+    const region = composerRegion();
+    if (!region) return false;
+    return fileCardVisible(region, filename) || (region.textContent || '').includes(filename);
+  }
+  function visibleEnabled(el) {
+    if (!(el instanceof HTMLElement) || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== 'none' && cs.visibility !== 'hidden' && cs.pointerEvents !== 'none';
+  }
+  function sendButton() {
+    const selector = '[data-testid="send-button"], button[aria-label="Send prompt"], button[aria-label="Send message"], button[aria-label="Send"], button[aria-label*="Send" i], button[title*="Send" i]';
+    const region = composerRegion();
+    const local = region ? [...region.querySelectorAll(selector)] : [];
+    const global = [...document.querySelectorAll(selector)];
+    const seen = new Set();
+    const candidates = [...local, ...global].filter(x => !seen.has(x) && seen.add(x) && visibleEnabled(x));
+    candidates.sort((a,b) => {
+      const score = x => (x.getAttribute('data-testid') === 'send-button' ? 100 : 0) + (region?.contains(x) ? 20 : 0) + (/send prompt/i.test(x.getAttribute('aria-label')||'') ? 10 : 0);
+      return score(b) - score(a);
+    });
+    return candidates[0] || null;
+  }
+  function filenameVisibleInUserMessage(filename) {
+    return [...document.querySelectorAll('[data-message-author-role="user"]')].some(n => fileCardVisible(n, filename));
+  }
+  function assistantMessageFor(node) {
+    if (!(node instanceof Element)) return null;
+    return node.closest('[data-message-author-role="assistant"]') || node.querySelector?.('[data-message-author-role="assistant"]') || null;
+  }
+  function lastAssistantMessage() {
+    const all=[...document.querySelectorAll('[data-message-author-role="assistant"]')];
+    return all.length?all[all.length-1]:null;
+  }
+  function findJobCards(root) {
+    const base = root instanceof Element ? root : document;
+    const clickableSelector = 'a,button,[role="button"]';
+    const nodes = [];
+    if (base instanceof Element && base.matches?.(clickableSelector)) nodes.push(base);
+    nodes.push(...(base.querySelectorAll?.(clickableSelector) || []));
+    const out = []; const seen = new Set();
+    for (const n of nodes) {
+      if (seen.has(n)) continue; seen.add(n);
+      const haystack = [n.textContent || '', n.getAttribute?.('download') || '', n.getAttribute?.('aria-label') || '', n.getAttribute?.('title') || ''].join(' ');
+      const m = haystack.match(JOB_RE);
+      if (!m) continue;
+      const assistant = n.closest?.('[data-message-author-role="assistant"]');
+      if (assistant) out.push({jobId:m[1], filename:`cla-job--${m[1]}.aijob`, element:n, assistant, sourceUrl:n instanceof HTMLAnchorElement?n.href:null});
+    }
+    return out;
+  }
+  function stopMarkerIn(root) {
+    const msg = assistantMessageFor(root);
+    return msg && /(^|\s)LOCAL_AGENT_STOP(\s|$)/.test(msg.textContent || '');
+  }
+  function stageText(text) {
+    const c=composer(); if(!c) throw new Error('ChatGPT composer not found');
+    if(composerHasDraft()) throw new Error('Composer already contains a user draft');
+    c.focus();
+    if ('value' in c) {
+      const proto=Object.getPrototypeOf(c); const d=Object.getOwnPropertyDescriptor(proto,'value');
+      if(d?.set)d.set.call(c,text); else c.value=text;
+      c.dispatchEvent(new Event('input',{bubbles:true}));
+    } else {
+      c.textContent=text;
+      c.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
+    }
+  }
+  async function attachResult(filename, jsonText) {
+    const input = fileInput();
+    if (!input) throw new Error('ChatGPT file input not found');
+    const file = new File([jsonText], filename, {type:'application/json'});
+    const dt = new DataTransfer(); dt.items.add(file); input.files = dt.files;
+    input.dispatchEvent(new Event('change', {bubbles:true}));
+  }
+  async function submitAndVerify(filename, timeoutMs=120000) {
+    const deadline = Date.now()+timeoutMs;
+
+    // File input change is asynchronous in ChatGPT/React. Do not try to submit
+    // until the attachment is actually represented in the composer UI.
+    while (Date.now()<deadline && !filenameVisibleInComposer(filename)) {
+      if (filenameVisibleInUserMessage(filename)) return true;
+      await new Promise(r=>setTimeout(r,100));
+    }
+    if (!filenameVisibleInComposer(filename)) throw new Error('Result attachment did not become visible in composer');
+
+    let initiated = false;
+    for (let attempt=0; attempt<3 && Date.now()<deadline && !initiated; attempt++) {
+      let b;
+      while (Date.now()<deadline) {
+        if (filenameVisibleInUserMessage(filename)) return true;
+        if (!isGenerating() && (b=sendButton()) && !b.disabled) break;
+        await new Promise(r=>setTimeout(r,150));
+      }
+      if (!b || b.disabled) throw new Error('ChatGPT send button did not become ready');
+
+      b.scrollIntoView?.({block:'nearest',inline:'nearest'});
+      b.focus?.();
+      b.click();
+      const probeUntil = Math.min(deadline, Date.now()+1800);
+      while (Date.now()<probeUntil) {
+        if (filenameVisibleInUserMessage(filename)) return true;
+        if (!filenameVisibleInComposer(filename) || isGenerating()) { initiated=true; break; }
+        await new Promise(r=>setTimeout(r,100));
+      }
+
+      if (!initiated && attempt===1) {
+        // React/UI builds can render the submit control outside the actual form.
+        // Fall back to the composer's form rather than only button.closest('form').
+        const form=b.closest?.('form') || composer()?.closest?.('form');
+        if (form?.requestSubmit) {
+          try { form.requestSubmit(b); } catch { try { form.requestSubmit(); } catch {} }
+          const probeUntil2=Math.min(deadline,Date.now()+1800);
+          while(Date.now()<probeUntil2){
+            if(filenameVisibleInUserMessage(filename))return true;
+            if(!filenameVisibleInComposer(filename)||isGenerating()){initiated=true;break;}
+            await new Promise(r=>setTimeout(r,100));
+          }
+        }
+      }
+
+      if (!initiated && attempt===2) {
+        // Last DOM-only fallback: drive the currently focused composer through its
+        // normal Enter submit path. Synthetic keyboard input is intentionally the
+        // final fallback, after click + requestSubmit, to minimize double-submit risk.
+        const c=composer();
+        if(c){
+          c.focus();
+          for(const type of ['keydown','keypress','keyup']){
+            try{c.dispatchEvent(new KeyboardEvent(type,{key:'Enter',code:'Enter',bubbles:true,cancelable:true}));}catch{}
+          }
+          const probeUntil3=Math.min(deadline,Date.now()+1800);
+          while(Date.now()<probeUntil3){
+            if(filenameVisibleInUserMessage(filename))return true;
+            if(!filenameVisibleInComposer(filename)||isGenerating()){initiated=true;break;}
+            await new Promise(r=>setTimeout(r,100));
+          }
+        }
+      }
+    }
+    if (!initiated && filenameVisibleInComposer(filename)) throw new Error('ChatGPT send control did not initiate submission');
+
+    while (Date.now()<deadline) {
+      if (filenameVisibleInUserMessage(filename)) return true;
+      await new Promise(r=>setTimeout(r,200));
+    }
+    throw new Error('Submitted result filename did not become visible in user message');
+  }
+
+  window.__CLA_V3_ADAPTER__ = { JOB_RE, RESULT_RE, DELIVERY_RE, isGenerating, composerHasDraft, filenameVisibleInComposer, filenameVisibleInUserMessage, assistantMessageFor, lastAssistantMessage, findJobCards, stopMarkerIn, stageText, attachResult, submitAndVerify };
+})();

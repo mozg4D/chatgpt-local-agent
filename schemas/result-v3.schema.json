@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://chatgpt-local-agent.invalid/schema/transport-v3/result.schema.json",
+  "title": "ChatGPT Local Agent Transport v3 Result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol_version", "job_id", "job_sha256", "status", "timestamps", "summary", "actions", "artifacts"],
+  "properties": {
+    "protocol_version": {"const": 3},
+    "job_id": {"type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
+    "job_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "status": {"enum": ["COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED", "INTERRUPTED"]},
+    "timestamps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["received_at", "finished_at"],
+      "properties": {
+        "received_at": {"type": "string", "format": "date-time"},
+        "started_at": {"type": ["string", "null"], "format": "date-time"},
+        "finished_at": {"type": "string", "format": "date-time"}
+      }
+    },
+    "summary": {"type": "string", "maxLength": 4096},
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "type", "status"],
+        "properties": {
+          "id": {"type": "string"},
+          "type": {"type": "string"},
+          "status": {"enum": ["PENDING", "RUNNING", "COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED", "INTERRUPTED", "SKIPPED"]},
+          "duration_ms": {"type": "integer", "minimum": 0},
+          "summary": {"type": "string", "maxLength": 2048},
+          "error": {"$ref": "#/$defs/error"}
+        }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1, "maxLength": 255},
+          "path": {"type": "string"},
+          "mime": {"type": "string"},
+          "size_bytes": {"type": "integer", "minimum": 0},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      }
+    },
+    "error": {"$ref": "#/$defs/error"},
+    "metadata": {"type": "object", "additionalProperties": true}
+  },
+  "$defs": {
+    "error": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {"type": "string", "minLength": 1, "maxLength": 128},
+        "message": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "phase": {"enum": ["receive", "parse", "validation", "execution", "timeout", "cancel", "recovery", "delivery"]},
+        "action_id": {"type": "string"}
+      }
+    }
+  }
+}
