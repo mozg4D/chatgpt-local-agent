@@ -280,8 +280,8 @@ static async Task ProcessTimeoutPreservesOutput()
     var p=WriteJob(root,id,JobBytes(id,A("proc","process.run",pars,500)));
     await engine.SubmitDownloadedJobAsync(id,p,null);await WaitTerminal(engine,id,10000);Assert(engine.GetRecord(id)!.Status=="TIMED_OUT");
     var doc=JsonSerializer.Deserialize<ResultDocument>(File.ReadAllText(paths.ResultPath(id)),JsonDefaults.Options)!;
-    var stdout=doc.Artifacts.FirstOrDefault(a=>a.Name.Contains("stdout",StringComparison.OrdinalIgnoreCase));Assert(stdout?.Path is not null&&File.Exists(stdout.Path),"partial stdout artifact missing from result");
-    Assert(File.ReadAllText(stdout.Path).Contains("PARTIAL_BEFORE_TIMEOUT"),"partial stdout was not preserved");
+    var stdout=doc.Artifacts.FirstOrDefault(a=>a.Name.Contains("stdout",StringComparison.OrdinalIgnoreCase));var stdoutPath=stdout?.Path;Assert(stdoutPath is not null&&File.Exists(stdoutPath),"partial stdout artifact missing from result");
+    Assert(File.ReadAllText(stdoutPath!).Contains("PARTIAL_BEFORE_TIMEOUT"),"partial stdout was not preserved");
 }
 
 file sealed class ThrowingValidationCapability : ICapability

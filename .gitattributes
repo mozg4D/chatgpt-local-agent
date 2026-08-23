@@ -1,0 +1,15 @@
+# Keep repository text deterministic across Windows/Linux checkouts.
+* text=auto eol=lf
+
+# Windows command files, if added later, require CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary artifacts must never be line-ending normalized.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.wasm binary
+*.zip binary
