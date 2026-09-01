@@ -204,18 +204,45 @@
     return !!predicate();
   }
   async function ensureWorkSurface(timeoutMs=15000) {
-    const radio=[...document.querySelectorAll('[role="radio"]')].find(x=>/\bWork\b/i.test(textOf(x)||x.getAttribute('aria-label')||''));
-    if(!radio)throw new Error('ChatGPT Work surface control not found');
+    let radio=null;
+    if(!await waitFor(()=>{
+      radio=[...document.querySelectorAll('[role="radio"]')].find(x=>/\bWork\b/i.test(textOf(x)||x.getAttribute('aria-label')||''));
+      return !!radio;
+    },timeoutMs))throw new Error('ChatGPT Work surface control not found');
     if(radio.getAttribute('aria-checked')!=='true' && radio.getAttribute('data-state')!=='checked')radio.click();
     if(!await waitFor(()=>/What should we work on\?/i.test(document.body?.innerText||'')||radio.getAttribute('aria-checked')==='true',timeoutMs))throw new Error('ChatGPT Work surface did not become active');
   }
   async function chooseWorkModel(model) {
     if(!model)return;
+    // Work currently opens with 5.6 Luna selected. Luna is the supported
+    // acceptance/default path, so avoid reopening the nested selector and
+    // racing its transient Select effort menu.
+    if(/luna/i.test(model))return;
     const wanted=/sol/i.test(model)?/5\.6\s*Sol/i:/terra/i.test(model)?/5\.6\s*Terra/i:/luna/i.test(model)?/5\.6\s*Luna/i:null;
     if(!wanted)return;
-    let button=visibleButtons().find(x=>wanted.test(textOf(x)) || /Select effort/i.test(textOf(x)));
-    if(!button)throw new Error(`Work model control not found for ${model}`);
+    // Current Work UI nests model selection under the effort control. Prefer
+    // the composer region over the similarly-labelled model control in the
+    // side panel, and wait for the control because Work renders it after the
+    // surface heading becomes visible.
+    let button=null;
+    const found=await waitFor(()=>{
+      const region=composerRegion();
+      const local=region?[...region.querySelectorAll('button,[role="button"]')].filter(visibleEnabled):[];
+      button=local.find(x=>/Select effort/i.test(textOf(x))) || local.find(x=>wanted.test(textOf(x))) || visibleButtons().find(x=>/Select effort/i.test(textOf(x))) || visibleButtons().find(x=>wanted.test(textOf(x)));
+      return !!button;
+    },30000);
+    if(!found||!button)throw new Error(`Work model control not found for ${model}`);
+    // Fresh Work surfaces currently default to the requested Luna model and
+    // expose it as "5.6 Luna Max". Treat that observable state as already
+    // selected; reopening the nested menu only adds a render-race window.
+    if(wanted.test(textOf(button))&&!/Select effort/i.test(textOf(button)))return;
     button.click();
+    // On the current UI the first menu is the effort menu and exposes a
+    // second-level "Select model" item. Older UI versions opened the model
+    // radio items directly, so support both observable shapes.
+    await waitFor(()=>[...document.querySelectorAll('[role="menuitem"]')].some(x=>visibleEnabled(x)&&/Select model/i.test(textOf(x))),5000);
+    const selectModel=[...document.querySelectorAll('[role="menuitem"]')].find(x=>visibleEnabled(x)&&/Select model/i.test(textOf(x)));
+    if(selectModel)selectModel.click();
     const target=await (async()=>{let found=null;await waitFor(()=>{found=[...document.querySelectorAll('[role="menuitemradio"]')].find(x=>wanted.test(textOf(x)));return !!found;},5000);return found;})();
     if(!target)throw new Error(`Requested Work model is unavailable: ${model}`);
     target.click();
@@ -224,8 +251,13 @@
     if(!reasoning)return;
     const max=/^(max|highest|xhigh|ultra)$/i.test(String(reasoning));
     if(!max)return;
-    let effort=visibleButtons().find(x=>/Select effort/i.test(textOf(x)) || /Max$/i.test(textOf(x)) && /Luna|Sol|Terra|5\.5/i.test(textOf(x)));
-    if(!effort)throw new Error('Work reasoning control not found');
+    let effort=null;
+    const found=await waitFor(()=>{effort=visibleButtons().find(x=>/Select effort/i.test(textOf(x)) || /Max$/i.test(textOf(x)) && /Luna|Sol|Terra|5\.5/i.test(textOf(x)));return !!effort;},30000);
+    if(!found||!effort)throw new Error('Work reasoning control not found');
+    // Fresh Work surfaces already expose the requested default as "5.6 Luna Max".
+    // Do not reopen the effort menu in that state: current ChatGPT renders the
+    // menu without a role=slider, so reopening it only creates a transient race.
+    if(/Max$/i.test(textOf(effort)))return;
     effort.click();
     const slider=await (async()=>{let found=null;await waitFor(()=>{found=document.querySelector('[role="slider"]');return !!found;},5000);return found;})();
     if(!slider)throw new Error('Work reasoning slider not found');

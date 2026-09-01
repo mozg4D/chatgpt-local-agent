@@ -95,7 +95,7 @@
     if(!activeWork)activeWork={workId,assistantAtStart:A.lastAssistantMessage(),startedAt:Date.now()};
     if(command.type==='work.send'){const result=await A.sendWorkFollowup(payload.prompt||'');await reportWork(true);return {...result,state:'RUNNING',conversation_url:location.origin+location.pathname};}
     if(command.type==='work.stop'){const result=await A.stopWork();activeWork=null;await msg({type:'CLA_WORK_REPORT',workId,state:'STOPPED',conversationUrl:location.origin+location.pathname});return result;}
-    if(command.type==='work.close'){await msg({type:'CLA_WORK_REPORT',workId,state:'CLOSED',conversationUrl:location.origin+location.pathname});return {state:'CLOSED',conversation_url:location.origin+location.pathname};}
+    if(command.type==='work.close'){try{await msg({type:'CLA_WORK_REPORT',workId,state:'CLOSED',conversationUrl:location.origin+location.pathname});}finally{activeWork=null;lastWorkReportedState='CLOSED';}return {state:'CLOSED',conversation_url:location.origin+location.pathname};}
     throw new Error(`Unsupported Work command ${command.type}`);
   }
   setInterval(()=>{reportWork(false).catch(()=>{});},1000);
@@ -147,6 +147,7 @@
   }
   chrome.runtime.onMessage.addListener((m,_sender,sendResponse)=>{if(m?.type!=='CLA_RETRY_JOB')return;retryPersistedJob(m.attemptId,m.jobId,m.filename,m.sourceUrl||null).then(sendResponse).catch(e=>sendResponse({ok:false,error:String(e)}));return true;});
   chrome.runtime.onMessage.addListener((m,_sender,sendResponse)=>{
+    if(m?.type==='CLA_PING'){sendResponse({ok:true});return true;}
     if(m?.type==='CLA_WORK_RESTORE'){activeWork={workId:m.workId,assistantAtStart:A.lastAssistantMessage(),startedAt:Date.now()};lastWorkReportedState=null;reportWork(true).then(()=>sendResponse({ok:true,state:currentWorkState()||'UNKNOWN'})).catch(e=>sendResponse({ok:false,error:String(e)}));return true;}
     if(m?.type!=='CLA_WORK_COMMAND')return;
     executeWorkCommand(m.command).then(sendResponse).catch(e=>sendResponse({ok:false,error:String(e)}));return true;

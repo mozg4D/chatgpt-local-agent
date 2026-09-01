@@ -7,6 +7,8 @@ import {
 const BASE = 'http://127.0.0.1:17372';
 const RECOVERY_ALARM = 'cla-v3-download-recovery';
 const COMMAND_ALARM = 'cla-v3-browser-command-poll';
+const COMMAND_READY_TIMEOUT_MS = 20000;
+const COMMAND_MESSAGE_TIMEOUT_MS = 120000;
 let sessionToken = null;
 const commandSessionId = 'extension-' + crypto.randomUUID();
 let commandPolling = false;
@@ -214,6 +216,22 @@ async function getCommandTab(command){
   return tab;
 }
 async function commandJson(path,options={}){return json(path,options);}
+function sleep(ms){return new Promise(resolve=>setTimeout(resolve,ms));}
+function sendMessageWithTimeout(tabId,message,timeoutMs=COMMAND_MESSAGE_TIMEOUT_MS){return new Promise((resolve,reject)=>{
+  let settled=false;const timer=setTimeout(()=>{if(!settled){settled=true;reject(new Error(`tab message timeout after ${timeoutMs}ms`));}},timeoutMs);
+  try{chrome.tabs.sendMessage(tabId,message,response=>{if(settled)return;settled=true;clearTimeout(timer);const e=chrome.runtime.lastError;if(e)reject(new Error(e.message));else resolve(response||{});});}
+  catch(e){if(!settled){settled=true;clearTimeout(timer);reject(e);}}
+});}
+async function waitForContentScript(tab,timeoutMs=COMMAND_READY_TIMEOUT_MS){
+  if(!Number.isInteger(tab?.id))throw new Error('target tab has no id');
+  const deadline=Date.now()+timeoutMs;let lastError='content script is not ready';
+  while(Date.now()<deadline){
+    try{const response=await sendMessageWithTimeout(tab.id,{type:'CLA_PING'},750);if(response?.ok)return true;lastError='content script rejected readiness ping';}
+    catch(e){lastError=String(e?.message||e);}
+    await sleep(250);
+  }
+  throw new Error(`content script readiness timeout: ${lastError}`);
+}
 async function completeBrowserCommand(command,tab,response){
   const workState=response?.state||response?.work_state||null;
   const result=response?.result?response.result:{ok:true,state:workState,tab_id:tab?.id??null,conversation_url:response?.conversation_url||null};
@@ -227,12 +245,23 @@ async function dispatchBrowserCommand(command){
   commandBusy.add(command.command_id);
   let tab=null;
   try{
-    tab=command.type==='work.spawn'?await getCommandTab(command):Number.isInteger(command.tab_id)?await chrome.tabs.get(command.tab_id):null;
+    if(command.type==='work.spawn')tab=await getCommandTab(command);
+    else if(Number.isInteger(command.tab_id))tab=await chrome.tabs.get(command.tab_id);
+    else if(command.work_id){
+      // Follow-up/stop/close commands are created before a browser tab is selected.
+      // Resolve the durable registry tab here so lifecycle commands can reach an
+      // existing Work conversation after a service-worker restart.
+      try{
+        const work=await commandJson(`/api/v3/work/${encodeURIComponent(command.work_id)}`);
+        if(Number.isInteger(work?.tab_id))tab=await chrome.tabs.get(work.tab_id);
+      }catch{}
+    }
     if(!tab)throw new Error('target tab is unavailable');
+    if(command.type==='work.spawn')await waitForContentScript(tab);
     const claimed=await commandJson(`/api/v3/browser/commands/${encodeURIComponent(command.command_id)}/claim`,{method:'POST',body:JSON.stringify({session_id:commandSessionId,tab_id:tab.id,conversation_url:tab.url||null})});
     if(!claimed||claimed.error)return;
     await commandJson(`/api/v3/browser/commands/${encodeURIComponent(command.command_id)}/bind`,{method:'POST',body:JSON.stringify({session_id:commandSessionId,tab_id:tab.id,conversation_url:tab.url||null})});
-    const response=await new Promise((resolve,reject)=>chrome.tabs.sendMessage(tab.id,{type:'CLA_WORK_COMMAND',command},r=>{const e=chrome.runtime.lastError;if(e)reject(new Error(e.message));else resolve(r||{});}));
+    const response=await sendMessageWithTimeout(tab.id,{type:'CLA_WORK_COMMAND',command});
     if(response?.ok===false)throw new Error(response.error||'content adapter rejected Work command');
     await completeBrowserCommand(command,tab,response);
   }catch(e){
@@ -250,7 +279,19 @@ async function restoreKnownWorkTabs(){
 }
 async function pollBrowserCommands(){
   if(commandPolling)return;commandPolling=true;
-  try{const raw=await commandJson('/api/v3/browser/commands/pending?limit=16');const commands=Array.isArray(raw)?raw:(Array.isArray(raw?.items)?raw.items:[]);for(const command of commands)await dispatchBrowserCommand(command);await restoreKnownWorkTabs();}catch{}finally{commandPolling=false;}
+  try{
+    const raw=await commandJson('/api/v3/browser/commands/pending?limit=16');
+    const commands=Array.isArray(raw)?raw:(Array.isArray(raw?.items)?raw.items:[]);
+    commands.sort((a,b)=>Number(a?.state!=='QUEUED')-Number(b?.state!=='QUEUED'));
+    const queued=commands.filter(command=>command?.state==='QUEUED');
+    const retryable=commands.filter(command=>command?.state!=='QUEUED');
+    // Fresh commands must finish their claim/bind/send path before any stale retry is attempted.
+    for(const command of queued)await dispatchBrowserCommand(command);
+    // A stale tab can take up to the bounded message timeout. Retry one in the background so it
+    // never starves a command accepted while this poll is already in progress.
+    for(const command of retryable.slice(0,1))dispatchBrowserCommand(command).catch(()=>{});
+    await restoreKnownWorkTabs();
+  }catch{}finally{commandPolling=false;}
 }
 async function reconcileBrowserCommands(){try{await commandJson('/api/v3/browser/commands/reconcile',{method:'POST',body:JSON.stringify({session_id:commandSessionId})});}catch{}}
 chrome.alarms.onAlarm.addListener(a=>{if(a.name===COMMAND_ALARM)pollBrowserCommands().catch(()=>{});});
@@ -281,6 +322,9 @@ chrome.runtime.onMessage.addListener((msg,sender,sendResponse)=>{(async()=>{
         if(changed)await chrome.storage.local.set({intake});
       });
     }
+    // A newly loaded ChatGPT page is the earliest reliable readiness signal. Poll here as well as
+    // on the alarm so a queued Work command is not delayed when Chrome has just restarted the worker.
+    pollBrowserCommands().catch(()=>{});
     sendResponse({ok:true});return;
   }
   if(msg.type==='CLA_CLICKING') {
