@@ -11,10 +11,11 @@ public interface ICapability
     Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct);
 }
 
-public sealed class CapabilityContext(AppPaths paths, string jobId)
+public sealed class CapabilityContext(AppPaths paths, string jobId, OrchestrationServices? services = null)
 {
     public AppPaths Paths { get; } = paths;
     public string JobId { get; } = jobId;
+    public OrchestrationServices Services { get; } = services ?? new OrchestrationServices(paths);
     public string ArtifactDir => Paths.JobArtifactDir(JobId);
 
     public ArtifactRef WriteArtifact(string name, string content, string mime = "text/plain; charset=utf-8")
@@ -32,9 +33,11 @@ public sealed class CapabilityRegistry
 {
     private readonly Dictionary<string, ICapability> _caps = new(StringComparer.Ordinal);
 
-    public CapabilityRegistry(IEnumerable<ICapability>? caps = null)
+    public CapabilityRegistry(IEnumerable<ICapability>? caps = null) : this(new OrchestrationServices(new AppPaths()), caps) { }
+
+    public CapabilityRegistry(OrchestrationServices services, IEnumerable<ICapability>? caps = null)
     {
-        foreach (var capability in caps ?? BuiltIns()) _caps.Add(capability.Type, capability);
+        foreach (var capability in caps ?? BuiltIns(services)) _caps.Add(capability.Type, capability);
     }
 
     public void Validate(ActionSpec action)
@@ -49,11 +52,16 @@ public sealed class CapabilityRegistry
 
     public IReadOnlyCollection<string> Types => _caps.Keys;
 
-    private static IEnumerable<ICapability> BuiltIns() =>
+    private static IEnumerable<ICapability> BuiltIns(OrchestrationServices services) =>
     [
         new SleepCapability(), new ReadTextCapability(), new WriteTextCapability(), new ListCapability(),
         new MkdirCapability(), new DeleteCapability(), new CopyCapability(), new MoveCapability(),
-        new ProcessRunCapability(), new GitRunCapability()
+        new ProcessRunCapability(), new GitRunCapability(),
+        new WorkSpawnCapability(services), new WorkStatusCapability(services), new WorkSendCapability(services),
+        new WorkWaitCapability(services), new WorkCollectCapability(services), new WorkStopCapability(services),
+        new WorkCloseCapability(services), new WorkspaceCreateCapability(services), new WorkspaceStatusCapability(services),
+        new WorkspaceDiffCapability(services), new WorkspaceCheckpointCapability(services), new WorkspaceRollbackCapability(services),
+        new WorkspaceDisposeCapability(services)
     ];
 }
 
@@ -111,6 +119,20 @@ internal static class P
             if (item.ValueKind != JsonValueKind.String) throw new ProtocolException("BAD_PARAM", $"{name} items must be strings");
             list.Add(item.GetString()!);
             if (list.Count > 10_000) throw new ProtocolException("BAD_PARAM", $"{name} too long");
+        }
+        return [.. list];
+    }
+
+    public static string[] Strings(JsonElement p, string name, int maxItems = 32, int maxLength = 4096)
+    {
+        if (!p.TryGetProperty(name, out var element)) return [];
+        if (element.ValueKind != JsonValueKind.Array) throw new ProtocolException("BAD_PARAM", $"{name} must be array");
+        var list = new List<string>();
+        foreach (var item in element.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String) throw new ProtocolException("BAD_PARAM", $"{name} items must be strings");
+            var value = item.GetString() ?? ""; if (value.Length > maxLength) throw new ProtocolException("BAD_PARAM", $"{name} item too long");
+            list.Add(value); if (list.Count > maxItems) throw new ProtocolException("BAD_PARAM", $"{name} has too many items");
         }
         return [.. list];
     }
@@ -429,4 +451,163 @@ sealed class GitRunCapability : ProcessRunCapability
     }
     public override Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct)
         => Run(action, context, ct, "git", P.Args(action.Params), P.AbsPath(action.Params, "repo"), P.Int(action.Params, "max_output_bytes", 67_108_864, 1024, 1_073_741_824));
+}
+
+abstract class WorkCapabilityBase(OrchestrationServices services) : ICapability
+{
+    protected OrchestrationServices Services { get; } = services;
+    public abstract string Type { get; }
+    public abstract void Validate(ActionSpec action);
+    public abstract Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct);
+
+    protected static void WorkId(JsonElement p) { var id = P.Str(p, "work_id", true, 120); if (!ProtocolValidator.IsValidId(id)) throw new ProtocolException("BAD_WORK_ID", "work_id is not a valid identifier."); }
+    protected static int Timeout(JsonElement p, string name = "timeout_ms", int fallback = 60_000) => P.Int(p, name, fallback, 100, 604_800_000);
+    protected static string Summary(object value) => P.Preview(JsonSerializer.Serialize(value, JsonDefaults.Options), 4096);
+
+    protected async Task<WorkSessionRecord> WaitForWorkAsync(string workId, int timeoutMs, CancellationToken ct, bool interestingOnly = false)
+    {
+        var deadline = DateTimeOffset.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            ct.ThrowIfCancellationRequested(); var record = Services.WorkSessions.Get(workId);
+            if (record is null) throw new CapabilityException("WORK_NOT_FOUND", workId);
+            if (record.State is "FAILED" or "STOPPED" or "CLOSED" or "COMPLETED" || (interestingOnly && record.State == "WAITING_FOR_USER")) return record;
+            await Task.Delay(250, ct);
+        }
+        return Services.WorkSessions.Get(workId) ?? throw new CapabilityException("WORK_NOT_FOUND", workId);
+    }
+
+    protected async Task<BrowserCommandRecord> WaitForCommandAsync(string commandId, int timeoutMs, CancellationToken ct)
+    {
+        var deadline = DateTimeOffset.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            ct.ThrowIfCancellationRequested(); var record = Services.BrowserCommands.Get(commandId);
+            if (record is null) throw new CapabilityException("COMMAND_NOT_FOUND", commandId);
+            if (record.State is "COMPLETED" or "FAILED") return record;
+            await Task.Delay(250, ct);
+        }
+        return Services.BrowserCommands.Get(commandId) ?? throw new CapabilityException("COMMAND_NOT_FOUND", commandId);
+    }
+}
+
+sealed class WorkSpawnCapability(OrchestrationServices services) : WorkCapabilityBase(services)
+{
+    public override string Type => "work.spawn";
+    public override void Validate(ActionSpec action)
+    {
+        P.Strict(action.Params, "prompt", "goal", "model", "reasoning", "workspace_id", "handoff_files", "title", "role", "idempotency_key", "timeout_ms");
+        P.Str(action.Params, "prompt", true, 1_000_000); P.Bool(action.Params, "goal", true); P.Str(action.Params, "model", false, 120); P.Str(action.Params, "reasoning", false, 40); P.Str(action.Params, "workspace_id", false, 120); P.Strings(action.Params, "handoff_files"); P.Str(action.Params, "title", false, 120); P.Str(action.Params, "role", false, 80); P.Str(action.Params, "idempotency_key", false, 256); Timeout(action.Params);
+    }
+    public override async Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct)
+    {
+        var prompt = P.Str(action.Params, "prompt"); var key = action.Params.TryGetProperty("idempotency_key", out _) ? P.Str(action.Params, "idempotency_key") : $"{context.JobId}:{action.Id}:spawn";
+        var existing = Services.WorkSessions.FindByIdempotency(key);
+        if (existing is null && Services.WorkSessions.Snapshot().Count(x => x.State is "CREATING" or "RUNNING" or "WAITING_FOR_USER") >= 3)
+            throw new CapabilityException("WORK_CONCURRENCY_LIMIT", "The local runtime permits at most three active Work sessions; close or stop one before spawning a replacement.");
+        var request = new WorkSessionRequest(prompt, P.Bool(action.Params, "goal", true), P.Str(action.Params, "model", false, 120) is { Length: > 0 } model ? model : null, P.Str(action.Params, "reasoning", false, 40) is { Length: > 0 } reasoning ? reasoning : null, P.Str(action.Params, "workspace_id", false, 120) is { Length: > 0 } workspace ? workspace : null, P.Strings(action.Params, "handoff_files"), P.Str(action.Params, "title", false, 120) is { Length: > 0 } title ? title : null, P.Str(action.Params, "role", false, 80) is { Length: > 0 } role ? role : null, key);
+        var work = Services.WorkSessions.CreateOrGet(request);
+        if (work.State is "CREATING")
+        {
+            var payload = JsonSerializer.SerializeToElement(new { work_id = work.WorkId, prompt = request.Prompt, goal = request.Goal, model = request.Model, reasoning = request.Reasoning, workspace_id = request.WorkspaceId, handoff_files = request.HandoffFiles, title = request.Title, role = request.Role }, JsonDefaults.Options);
+            Services.BrowserCommands.Create("work.spawn", key, work.WorkId, payload);
+        }
+        var final = await WaitForWorkAsync(work.WorkId, Timeout(action.Params), ct);
+        if (final.State is "FAILED" or "STOPPED") throw new CapabilityException("WORK_SPAWN_FAILED", Summary(final));
+        if (final.State == "CREATING") throw new CapabilityException("WORK_SPAWN_TIMEOUT", Summary(final));
+        return new CapabilityOutcome($"Spawned {final.WorkId} state={final.State} tab_id={final.TabId?.ToString() ?? "unknown"} conversation={final.ConversationUrl ?? "unknown"}.");
+    }
+}
+
+sealed class WorkStatusCapability(OrchestrationServices services) : WorkCapabilityBase(services)
+{
+    public override string Type => "work.status";
+    public override void Validate(ActionSpec action) { P.Strict(action.Params, "work_id"); WorkId(action.Params); }
+    public override Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested(); var workId = P.Str(action.Params, "work_id"); var work = Services.WorkSessions.Get(workId) ?? throw new CapabilityException("WORK_NOT_FOUND", workId); return Task.FromResult(new CapabilityOutcome(Summary(work)));
+    }
+}
+
+sealed class WorkSendCapability(OrchestrationServices services) : WorkCapabilityBase(services)
+{
+    public override string Type => "work.send";
+    public override void Validate(ActionSpec action) { P.Strict(action.Params, "work_id", "prompt", "idempotency_key", "timeout_ms"); WorkId(action.Params); P.Str(action.Params, "prompt", true, 1_000_000); P.Str(action.Params, "idempotency_key", false, 256); Timeout(action.Params); }
+    public override async Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct)
+    {
+        var workId = P.Str(action.Params, "work_id"); if (Services.WorkSessions.Get(workId) is null) throw new CapabilityException("WORK_NOT_FOUND", workId); var key = P.Str(action.Params, "idempotency_key", false, 256) is { Length: > 0 } k ? k : $"{context.JobId}:{action.Id}:send"; var payload = JsonSerializer.SerializeToElement(new { work_id = workId, prompt = P.Str(action.Params, "prompt") }, JsonDefaults.Options); var command = Services.BrowserCommands.Create("work.send", key, workId, payload); var done = await WaitForCommandAsync(command.CommandId, Timeout(action.Params), ct); if (done.State == "FAILED") throw new CapabilityException("WORK_SEND_FAILED", done.Error ?? command.CommandId); return new CapabilityOutcome($"Sent follow-up to {workId}; command={done.CommandId}.");
+    }
+}
+
+sealed class WorkWaitCapability(OrchestrationServices services) : WorkCapabilityBase(services)
+{
+    public override string Type => "work.wait";
+    public override void Validate(ActionSpec action) { P.Strict(action.Params, "work_id", "timeout_ms"); WorkId(action.Params); Timeout(action.Params, fallback: 86_400_000); }
+    public override async Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct) { var work = await WaitForWorkAsync(P.Str(action.Params, "work_id"), Timeout(action.Params, fallback: 86_400_000), ct, true); return new CapabilityOutcome($"Work {work.WorkId} reached {work.State}. {Summary(work)}"); }
+}
+
+sealed class WorkCollectCapability(OrchestrationServices services) : WorkCapabilityBase(services)
+{
+    public override string Type => "work.collect";
+    public override void Validate(ActionSpec action) { P.Strict(action.Params, "work_id"); WorkId(action.Params); }
+    public override Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested(); var workId = P.Str(action.Params, "work_id"); var work = Services.WorkSessions.Get(workId) ?? throw new CapabilityException("WORK_NOT_FOUND", workId); if (string.IsNullOrWhiteSpace(work.WorkspaceId)) throw new CapabilityException("WORKSPACE_NOT_ASSOCIATED", $"Work {workId} has no workspace_id."); var workspace = Services.Workspaces.Get(work.WorkspaceId!); if (workspace is null || workspace.State == "DISPOSED") throw new CapabilityException("WORKSPACE_NOT_FOUND", work.WorkspaceId!); var result = Path.Combine(workspace.Path, ".agent", "RESULT.md"); var state = Path.Combine(workspace.Path, ".agent", "STATE.json"); if (!File.Exists(result) || !File.Exists(state)) throw new CapabilityException("WORK_RESULT_MISSING", $"Expected {result} and {state}."); Services.WorkSessions.Update(workId, r => { r.ResultPath = result; r.State = r.State == "RUNNING" ? "COMPLETED" : r.State; return r; }); return Task.FromResult(new CapabilityOutcome($"Collected {workId}: RESULT.md and STATE.json are present at {result} and {state}."));
+    }
+}
+
+sealed class WorkStopCapability(OrchestrationServices services) : WorkCapabilityBase(services)
+{
+    public override string Type => "work.stop";
+    public override void Validate(ActionSpec action) { P.Strict(action.Params, "work_id", "idempotency_key", "timeout_ms"); WorkId(action.Params); P.Str(action.Params, "idempotency_key", false, 256); Timeout(action.Params); }
+    public override async Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct) { var workId = P.Str(action.Params, "work_id"); var key = P.Str(action.Params, "idempotency_key", false, 256) is { Length: > 0 } k ? k : $"{context.JobId}:{action.Id}:stop"; var command = Services.BrowserCommands.Create("work.stop", key, workId, JsonSerializer.SerializeToElement(new { work_id = workId }, JsonDefaults.Options)); var done = await WaitForCommandAsync(command.CommandId, Timeout(action.Params), ct); if (done.State == "FAILED") throw new CapabilityException("WORK_STOP_FAILED", done.Error ?? command.CommandId); Services.WorkSessions.Update(workId, r => { r.State = "STOPPED"; return r; }); return new CapabilityOutcome($"Stopped {workId}."); }
+}
+
+sealed class WorkCloseCapability(OrchestrationServices services) : WorkCapabilityBase(services)
+{
+    public override string Type => "work.close";
+    public override void Validate(ActionSpec action) { P.Strict(action.Params, "work_id", "idempotency_key", "timeout_ms"); WorkId(action.Params); P.Str(action.Params, "idempotency_key", false, 256); Timeout(action.Params); }
+    public override async Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct) { var workId = P.Str(action.Params, "work_id"); var key = P.Str(action.Params, "idempotency_key", false, 256) is { Length: > 0 } k ? k : $"{context.JobId}:{action.Id}:close"; var command = Services.BrowserCommands.Create("work.close", key, workId, JsonSerializer.SerializeToElement(new { work_id = workId }, JsonDefaults.Options)); var done = await WaitForCommandAsync(command.CommandId, Timeout(action.Params), ct); if (done.State == "FAILED") throw new CapabilityException("WORK_CLOSE_FAILED", done.Error ?? command.CommandId); Services.WorkSessions.Update(workId, r => { r.State = "CLOSED"; return r; }); return new CapabilityOutcome($"Closed {workId}."); }
+}
+
+sealed class WorkspaceCreateCapability(OrchestrationServices services) : WorkCapabilityBase(services)
+{
+    public override string Type => "workspace.create";
+    public override void Validate(ActionSpec action) { P.Strict(action.Params, "repo_path", "workspace_id", "branch", "source_ref", "path"); P.AbsPath(action.Params, "repo_path"); P.Str(action.Params, "workspace_id", false, 120); P.Str(action.Params, "branch", false, 255); P.Str(action.Params, "source_ref", false, 255); P.Str(action.Params, "path", false, 2048); }
+    public override async Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct) { var r = await Services.Workspaces.CreateAsync(P.AbsPath(action.Params, "repo_path"), P.Str(action.Params, "workspace_id", false, 120), P.Str(action.Params, "branch", false, 255), P.Str(action.Params, "source_ref", false, 255), P.Str(action.Params, "path", false, 2048), ct); return new CapabilityOutcome($"Created workspace {r.WorkspaceId} at {r.Path} on {r.Branch} ({r.Head})."); }
+}
+
+class WorkspaceStatusCapability(OrchestrationServices services) : WorkCapabilityBase(services)
+{
+    public override string Type => "workspace.status";
+    public override void Validate(ActionSpec action) { P.Strict(action.Params, "workspace_id"); P.Str(action.Params, "workspace_id"); }
+    public override async Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct) { var r = await Services.Workspaces.StatusAsync(P.Str(action.Params, "workspace_id"), ct); return new CapabilityOutcome(Summary(r)); }
+}
+
+sealed class WorkspaceDiffCapability(OrchestrationServices services) : WorkCapabilityBase(services)
+{
+    public override string Type => "workspace.diff";
+    public override void Validate(ActionSpec action) { P.Strict(action.Params, "workspace_id"); P.Str(action.Params, "workspace_id"); }
+    public override async Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct) { var r = await Services.Workspaces.StatusAsync(P.Str(action.Params, "workspace_id"), ct); return new CapabilityOutcome(P.Preview(r.DiffSummary ?? "", 4096)); }
+}
+
+sealed class WorkspaceCheckpointCapability(OrchestrationServices services) : WorkCapabilityBase(services)
+{
+    public override string Type => "workspace.checkpoint";
+    public override void Validate(ActionSpec action) { P.Strict(action.Params, "workspace_id", "label"); P.Str(action.Params, "workspace_id"); P.Str(action.Params, "label", false, 200); }
+    public override async Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct) { var r = await Services.Workspaces.CheckpointAsync(P.Str(action.Params, "workspace_id"), P.Str(action.Params, "label", false, 200), ct); return new CapabilityOutcome($"Checkpoint {r.CheckpointId} captured at HEAD {r.Head}; dirty={r.Dirty}."); }
+}
+
+sealed class WorkspaceRollbackCapability(OrchestrationServices services) : WorkCapabilityBase(services)
+{
+    public override string Type => "workspace.rollback";
+    public override void Validate(ActionSpec action) { P.Strict(action.Params, "workspace_id", "checkpoint_id", "discard_changes", "discard_untracked"); P.Str(action.Params, "workspace_id"); P.Str(action.Params, "checkpoint_id"); P.Bool(action.Params, "discard_changes", false); P.Bool(action.Params, "discard_untracked", false); }
+    public override async Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct) { var r = await Services.Workspaces.RollbackAsync(P.Str(action.Params, "workspace_id"), P.Str(action.Params, "checkpoint_id"), P.Bool(action.Params, "discard_changes", false), P.Bool(action.Params, "discard_untracked", false), ct); return new CapabilityOutcome($"Rolled back {r.WorkspaceId} to {r.Head}; dirty={r.Dirty}."); }
+}
+
+sealed class WorkspaceDisposeCapability(OrchestrationServices services) : WorkCapabilityBase(services)
+{
+    public override string Type => "workspace.dispose";
+    public override void Validate(ActionSpec action) { P.Strict(action.Params, "workspace_id", "confirm"); P.Str(action.Params, "workspace_id"); P.Bool(action.Params, "confirm", false); }
+    public override async Task<CapabilityOutcome> ExecuteAsync(ActionSpec action, CapabilityContext context, CancellationToken ct) { var r = await Services.Workspaces.DisposeAsync(P.Str(action.Params, "workspace_id"), P.Bool(action.Params, "confirm", false), ct); return new CapabilityOutcome($"Disposed workspace {r.WorkspaceId}; the branch remains in Git history."); }
 }

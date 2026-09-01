@@ -7,7 +7,8 @@
   "permissions": [
     "storage",
     "downloads",
-    "alarms"
+    "alarms",
+    "tabs"
   ],
   "host_permissions": [
     "http://127.0.0.1:17372/*"
@@ -24,6 +25,7 @@
       ],
       "js": [
         "chatgpt-adapter.js",
+        "delivery-state.js",
         "content.js"
       ],
       "run_at": "document_idle"

@@ -15,6 +15,7 @@ public sealed class WorkerEngine : IAsyncDisposable
     private readonly JournalLedger _ledger;
     private readonly ResultStore _results;
     private readonly CapabilityRegistry _registry;
+    private readonly OrchestrationServices _services;
     private readonly Channel<(JobSpec Job, string Sha)> _queue = Channel.CreateBounded<(JobSpec,string)>(new BoundedChannelOptions(ClaConstants.ExecutionQueueCapacity)
     {
         SingleReader = true,
@@ -33,7 +34,7 @@ public sealed class WorkerEngine : IAsyncDisposable
 
     public WorkerEngine(AppPaths paths, CapabilityRegistry? registry = null, Action<Exception>? fatalHandler = null, Action<string>? trace = null)
     {
-        _paths = paths; _paths.EnsureAll(); _registry = registry ?? new(); _fatalHandler = fatalHandler; _trace = trace; _ledger = new(paths.LedgerPath); _results = new(paths);
+        _paths = paths; _paths.EnsureAll(); _services = new OrchestrationServices(paths); _registry = registry ?? new CapabilityRegistry(_services); _fatalHandler = fatalHandler; _trace = trace; _ledger = new(paths.LedgerPath); _results = new(paths);
         CleanupSpool();
         RecoverStartup();
         _loop = Task.Run(ProcessLoopAsync);
@@ -250,7 +251,7 @@ public sealed class WorkerEngine : IAsyncDisposable
                 if(a.TimeoutMs is { } atm) actionCts.CancelAfter(TimeSpan.FromMilliseconds(atm));
                 try
                 {
-                    var outcome=await _registry.ExecuteAsync(a,new CapabilityContext(_paths,job.JobId),actionCts.Token);
+                    var outcome=await _registry.ExecuteAsync(a,new CapabilityContext(_paths,job.JobId,_services),actionCts.Token);
                     asw.Stop(); actionResults.Add(new(){Id=a.Id,Type=a.Type,Status="COMPLETED",DurationMs=asw.ElapsedMilliseconds,Summary=outcome.Summary}); if(outcome.Artifacts is not null)allArtifacts.AddRange(outcome.Artifacts);
                 }
                 catch(OperationCanceledException cancelled)

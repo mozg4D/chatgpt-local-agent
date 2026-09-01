@@ -11,7 +11,7 @@ let pass=0;const test=(name,fn)=>{try{fn();console.log('PASS ',name);pass++;}cat
 const requireText=(text,needle,msg)=>{if(!text.includes(needle))throw Error(msg||`missing ${needle}`);};
 
 test('manifest v3',()=>{if(manifest.manifest_version!==3)throw Error('not MV3');});
-test('required permissions minimal',()=>{for(const p of manifest.permissions)if(!['storage','downloads','alarms'].includes(p))throw Error('unexpected '+p);});
+test('required permissions are limited to control-plane needs',()=>{for(const p of manifest.permissions)if(!['storage','downloads','alarms','tabs'].includes(p))throw Error('unexpected '+p);for(const p of ['storage','downloads','alarms','tabs'])if(!manifest.permissions.includes(p))throw Error('missing '+p);});
 test('loopback host only',()=>{if(JSON.stringify(manifest.host_permissions)!==JSON.stringify(['http://127.0.0.1:17372/*']))throw Error('host permissions');});
 test('manifest key -> documented extension id',()=>{const der=Buffer.from(manifest.key,'base64');const h=crypto.createHash('sha256').update(der).digest().subarray(0,16);let id='';for(const b of h)id+=String.fromCharCode(97+(b>>4),97+(b&15));if(id!=='omcchndkaphjbidejhlgpmkofhbcfanj')throw Error(id);});
 for(const f of ['background.js','transport-core.js','chatgpt-adapter.js','content.js'])test(`syntax ${f}`,()=>execFileSync(process.execPath,['--check',path.join(root,'extension',f)],{stdio:'pipe'}));
@@ -72,4 +72,7 @@ test('idle control strip omits READY and diagnostic result counters',()=>{requir
 test('manual SEND preserves an existing user draft and never submits it',()=>{requireText(content,"if(fromAuto&&A.composerHasDraft())");requireText(content,"if(!fromAuto){statusText='RESULT STAGED'");const manual=content.indexOf("if(!fromAuto){statusText='RESULT STAGED'");const submit=content.indexOf('await A.submitAndVerify(filename)',manual);if(manual<0||submit<manual)throw Error('manual SEND does not branch before automatic submit');});
 test('AUTO waits rather than errors when a user draft exists',()=>{requireText(content,"statusText='AUTO WAIT · draft'");if(content.includes("autoError='draft present'"))throw Error('draft still becomes AUTO error');});
 test('batch SEND is one button regardless of pending member count',()=>{requireText(content,"const send=button('SEND'");requireText(content,'Attach ${pending} pending result');if(content.includes("`SEND${pending>1"))throw Error('SEND count implies per-result sends');});
+test('browser command plane has durable Work command polling',()=>{requireText(bg,'browser/commands/pending');requireText(bg,'CLA_WORK_COMMAND');requireText(bg,'COMMAND_ALARM');requireText(bg,'spawnIntents');});
+test('Work UI adapter uses observed Work/model/MAX controls',()=>{requireText(adapter,'role="radio"');requireText(adapter,'What should we work on');requireText(adapter,'menuitemradio');requireText(adapter,'role="slider"');requireText(adapter,'WORKER_PREAMBLE');});
+test('Work command restore/report survives content restart',()=>{requireText(content,'CLA_WORK_RESTORE');requireText(content,'CLA_WORK_REPORT');requireText(content,'currentWorkState');});
 console.log(`=== ${pass} extension/static PASS ===`);if(process.exitCode)process.exit(process.exitCode);

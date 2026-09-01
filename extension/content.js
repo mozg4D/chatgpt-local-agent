@@ -1,5 +1,6 @@
 (() => {
   const A=window.__CLA_V3_ADAPTER__; if(!A)return;
+  const DeliveryStateMachine=window.__CLA_DELIVERY_STATE__?.DeliveryStateMachine;
   const sessionId='ext-'+crypto.randomUUID();
   const baseline=new WeakSet();
   const processing=new WeakSet();
@@ -33,6 +34,7 @@
 
   const ui=document.createElement('div');ui.id='cla-v3-strip';Object.assign(ui.style,{position:'fixed',right:'12px',bottom:'12px',zIndex:'2147483647',font:'12px system-ui',background:'#111',color:'#eee',padding:'7px 9px',borderRadius:'8px',boxShadow:'0 2px 12px #0008',display:'flex',flexWrap:'nowrap',whiteSpace:'nowrap',gap:'7px',alignItems:'center',cursor:'grab',userSelect:'none',touchAction:'none'});document.documentElement.appendChild(ui);
   let armed=false, online=false, statusText='', pending=0;
+  let activeWork=null, lastWorkReportAt=0, lastWorkReportedState=null;
   function button(label,fn){const b=document.createElement('button');b.textContent=label;Object.assign(b.style,{font:'inherit',padding:'3px 6px',cursor:'pointer',flex:'0 0 auto',whiteSpace:'nowrap'});b.onclick=fn;return b;}
   function clampUi(left,top){const r=ui.getBoundingClientRect();return {left:Math.max(4,Math.min(left,Math.max(4,window.innerWidth-r.width-4))),top:Math.max(4,Math.min(top,Math.max(4,window.innerHeight-r.height-4)))};}
   function setUiRightTop(right,top){const r=ui.getBoundingClientRect();const maxRight=Math.max(4,window.innerWidth-r.width-4);ui.style.left='auto';ui.style.bottom='auto';ui.style.right=`${Math.max(4,Math.min(right,maxRight))}px`;ui.style.top=`${Math.max(4,Math.min(top,Math.max(4,window.innerHeight-r.height-4)))}px`;}
@@ -69,6 +71,34 @@
   baselineExisting();obs.observe(document.documentElement,{childList:true,subtree:true});
 
   function chatKey(url){try{const u=new URL(url,location.href);return u.origin+u.pathname.replace(/\/$/,'');}catch{return url||'';}}
+  function currentWorkState(){
+    if(!activeWork)return null;
+    if(A.isGenerating())return 'RUNNING';
+    const assistants=[...document.querySelectorAll('[data-message-author-role="assistant"]')];
+    const latest=assistants[assistants.length-1];
+    if(latest && latest!==activeWork.assistantAtStart && (latest.textContent||'').trim().length>0)return 'COMPLETED';
+    return 'WAITING_FOR_USER';
+  }
+  async function reportWork(force=false){
+    if(!activeWork)return;
+    const state=currentWorkState()||'UNKNOWN';const now=Date.now();
+    if(!force&&state===lastWorkReportedState&&now-lastWorkReportAt<3000)return;
+    lastWorkReportAt=now;lastWorkReportedState=state;
+    await msg({type:'CLA_WORK_REPORT',workId:activeWork.workId,state,conversationUrl:location.origin+location.pathname});
+  }
+  async function executeWorkCommand(command){
+    const payload=command?.payload||{};const workId=payload.work_id||command?.work_id;if(!workId)throw new Error('Work command has no work_id');
+    if(command.type==='work.spawn'){
+      activeWork={workId,assistantAtStart:A.lastAssistantMessage(),startedAt:Date.now()};lastWorkReportedState=null;
+      const result=await A.startWork({...payload,work_id:workId});await reportWork(true);return {...result,state:'RUNNING',conversation_url:location.origin+location.pathname};
+    }
+    if(!activeWork)activeWork={workId,assistantAtStart:A.lastAssistantMessage(),startedAt:Date.now()};
+    if(command.type==='work.send'){const result=await A.sendWorkFollowup(payload.prompt||'');await reportWork(true);return {...result,state:'RUNNING',conversation_url:location.origin+location.pathname};}
+    if(command.type==='work.stop'){const result=await A.stopWork();activeWork=null;await msg({type:'CLA_WORK_REPORT',workId,state:'STOPPED',conversationUrl:location.origin+location.pathname});return result;}
+    if(command.type==='work.close'){await msg({type:'CLA_WORK_REPORT',workId,state:'CLOSED',conversationUrl:location.origin+location.pathname});return {state:'CLOSED',conversation_url:location.origin+location.pathname};}
+    throw new Error(`Unsupported Work command ${command.type}`);
+  }
+  setInterval(()=>{reportWork(false).catch(()=>{});},1000);
   function itemChatIdentity(item){return item?.chat_identity??item?.chatIdentity??null;}
   function itemJobId(item){return item?.job_id??item?.jobId??null;}
   function forThisChat(item){const id=itemChatIdentity(item);return !!id&&chatKey(id)===chatKey(location.href);}
@@ -116,10 +146,15 @@
     if(!permit?.ok)return {ok:false,error:'click gate unavailable'}; card.element.click(); return {ok:true};
   }
   chrome.runtime.onMessage.addListener((m,_sender,sendResponse)=>{if(m?.type!=='CLA_RETRY_JOB')return;retryPersistedJob(m.attemptId,m.jobId,m.filename,m.sourceUrl||null).then(sendResponse).catch(e=>sendResponse({ok:false,error:String(e)}));return true;});
+  chrome.runtime.onMessage.addListener((m,_sender,sendResponse)=>{
+    if(m?.type==='CLA_WORK_RESTORE'){activeWork={workId:m.workId,assistantAtStart:A.lastAssistantMessage(),startedAt:Date.now()};lastWorkReportedState=null;reportWork(true).then(()=>sendResponse({ok:true,state:currentWorkState()||'UNKNOWN'})).catch(e=>sendResponse({ok:false,error:String(e)}));return true;}
+    if(m?.type!=='CLA_WORK_COMMAND')return;
+    executeWorkCommand(m.command).then(sendResponse).catch(e=>sendResponse({ok:false,error:String(e)}));return true;
+  });
 
   function makeDeliveryId(){return 'd-'+crypto.randomUUID();}
   function buildBundle(deliveryId,chatIdentity,results){return JSON.stringify({protocol_version:3,delivery_id:deliveryId,chat_identity:chatIdentity,created_at:new Date().toISOString(),result_count:results.length,results},null,2);}
-  async function deliverBatch(fromAuto){if(sendBusy)return;sendBusy=true;let batchRec=null;try{
+  async function deliverBatch(fromAuto){if(sendBusy)return;sendBusy=true;let batchRec=null;let deliveryMachine=null;try{
       if(fromAuto&&A.composerHasDraft()){statusText='AUTO WAIT · draft';autoIssue=false;autoError='';render();return;}
       if(!chatSettled()){statusText='WAIT_CHATGPT_IDLE';autoIssue=false;render();return;}
       await reconcileVisibleAttempts(true);
@@ -136,19 +171,20 @@
       }
       if(!members.length)return;
       const chatIdentity=chatKey(location.href);const text=buildBundle(deliveryId,chatIdentity,results);
+      deliveryMachine=DeliveryStateMachine?new DeliveryStateMachine():null;if(deliveryMachine)deliveryMachine.begin(deliveryId,filename,members);
       batchRec=await putDeliveryBatch(deliveryId,{filename,sessionId,chatIdentity,members,stage:'CLAIMED',fromAuto:!!fromAuto});
       try{
-        await A.attachResult(filename,text);batchRec=await putDeliveryBatch(deliveryId,{stage:'ATTACHED'});
+        await A.attachResult(filename,text);if(deliveryMachine)deliveryMachine.attached();batchRec=await putDeliveryBatch(deliveryId,{stage:'ATTACHED'});
         if(!fromAuto){statusText='RESULT STAGED';autoIssue=false;autoError='';return;}
-        batchRec=await putDeliveryBatch(deliveryId,{stage:'SUBMITTING'});await A.submitAndVerify(filename);
+        if(deliveryMachine)deliveryMachine.submitting();batchRec=await putDeliveryBatch(deliveryId,{stage:'SUBMITTING'});await A.submitAndVerify(filename);
         // submitAndVerify only succeeds after the exact attachment filename is visible in a user
         // message, so use that as visible proof for every batch member.
-        const acked=await ackBatch({...batchRec,deliveryId,filename,sessionId,chatIdentity,members},true);if(!acked)throw new Error('partial batch ACK; visible proof retained for recovery');
+        if(deliveryMachine)deliveryMachine.visibleProof();const acked=await ackBatch({...batchRec,deliveryId,filename,sessionId,chatIdentity,members},true);if(!acked)throw new Error('partial batch ACK; visible proof retained for recovery');if(deliveryMachine)deliveryMachine.ack();
         autoIssue=false;autoError='';
       }
       catch(e){
-        if(A.filenameVisibleInUserMessage(filename)){const acked=await ackBatch({...batchRec,deliveryId,filename,sessionId,chatIdentity,members},true);if(acked){autoIssue=false;autoError='';return;}throw e;}
-        await releaseBatch({...batchRec,deliveryId,filename,sessionId,chatIdentity,members});throw e;
+        if(A.filenameVisibleInUserMessage(filename)){if(deliveryMachine)deliveryMachine.visibleProof();const acked=await ackBatch({...batchRec,deliveryId,filename,sessionId,chatIdentity,members},true);if(acked){if(deliveryMachine)deliveryMachine.ack();autoIssue=false;autoError='';return;}throw e;}
+        if(deliveryMachine)deliveryMachine.release();await releaseBatch({...batchRec,deliveryId,filename,sessionId,chatIdentity,members});throw e;
       }
     }catch(e){autoIssue=true;autoError=String(e?.message||e).slice(0,96);statusText='ERROR · result batch pending · '+autoError;console.error('[CLA v3]',e);}finally{sendBusy=false;setTimeout(poll,100);render();}}
 

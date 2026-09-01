@@ -43,6 +43,9 @@ var tests = new List<(string Name, Func<Task> Run)>
     ("oversized job rejected before ledger identity", OversizedJobRejectedBeforeClaim),
     ("unexpected validation exception becomes durable failed", UnexpectedValidationExceptionFailsDurably),
     ("process timeout preserves partial stdout artifact", ProcessTimeoutPreservesOutput),
+    ("browser command idempotency and durable lifecycle", BrowserCommandLifecycle),
+    ("three Work sessions remain independently addressable", ThreeWorkSessions),
+    ("workspace checkpoint rollback and dispose", WorkspaceLifecycle),
 };
 
 var failed=0;
@@ -282,6 +285,33 @@ static async Task ProcessTimeoutPreservesOutput()
     var doc=JsonSerializer.Deserialize<ResultDocument>(File.ReadAllText(paths.ResultPath(id)),JsonDefaults.Options)!;
     var stdout=doc.Artifacts.FirstOrDefault(a=>a.Name.Contains("stdout",StringComparison.OrdinalIgnoreCase));var stdoutPath=stdout?.Path;Assert(stdoutPath is not null&&File.Exists(stdoutPath),"partial stdout artifact missing from result");
     Assert(File.ReadAllText(stdoutPath!).Contains("PARTIAL_BEFORE_TIMEOUT"),"partial stdout was not preserved");
+}
+
+static Task BrowserCommandLifecycle()
+{
+    var root=TempRoot();var paths=new AppPaths(root);var services=new OrchestrationServices(paths);var payload=JsonSerializer.SerializeToElement(new{work_id="work-test",prompt="harmless",goal=true},JsonDefaults.Options);
+    var first=services.BrowserCommands.Create("work.spawn","same-spawn","work-test",payload);var second=services.BrowserCommands.Create("work.spawn","same-spawn","work-test",payload);Assert(first.CommandId==second.CommandId,"idempotency key created duplicate browser commands");
+    Assert(services.BrowserCommands.Claim(first.CommandId,"extension-test",42,"https://chatgpt.com/" ) is not null);Assert(services.BrowserCommands.Bind(first.CommandId,"extension-test",42,"https://chatgpt.com/c/new") is not null);var done=services.BrowserCommands.Complete(first.CommandId,"extension-test",JsonSerializer.SerializeToElement(new{state="RUNNING"},JsonDefaults.Options),42,"https://chatgpt.com/c/new");Assert(done?.State=="COMPLETED");
+    var reloaded=new BrowserCommandStore(paths);Assert(reloaded.Get(first.CommandId)?.State=="COMPLETED");Assert(reloaded.Pending().Count==0);
+    var retry=reloaded.Create("work.send","restart-send","work-test",payload);Assert(reloaded.Claim(retry.CommandId,"old-extension",42,null) is not null);Assert(reloaded.ReconcileForSession("new-extension")==1);Assert(reloaded.Get(retry.CommandId)?.State=="INTERRUPTED");Assert(reloaded.Claim(retry.CommandId,"new-extension",42,null) is not null);return Task.CompletedTask;
+}
+
+static Task ThreeWorkSessions()
+{
+    var root=TempRoot();var paths=new AppPaths(root);var services=new OrchestrationServices(paths);var ids=new HashSet<string>();
+    for(var i=0;i<3;i++){var work=services.WorkSessions.CreateOrGet(new WorkSessionRequest($"task-{i}",true,"gpt-5.6-luna","max",$"workspace-{i}",[], $"worker-{i}", i==0?"hunter":i==1?"fixer":"verifier",$"parallel-{i}"));Assert(ids.Add(work.WorkId));services.WorkSessions.Report(work.WorkId,"RUNNING",100+i,$"https://chatgpt.com/c/{work.WorkId}",null,null);}
+    var reloaded=new WorkSessionRegistry(paths);Assert(reloaded.Snapshot().Count==3);Assert(reloaded.Snapshot().All(x=>x.State=="RUNNING"&&x.TabId is not null));return Task.CompletedTask;
+}
+
+static Task WorkspaceLifecycle()
+{
+    var root=TempRoot();var repo=Path.Combine(root,"repo");Directory.CreateDirectory(repo);RunGit(repo,"init");RunGit(repo,"config","user.email","cla-tests@example.invalid");RunGit(repo,"config","user.name","CLA Tests");File.WriteAllText(Path.Combine(repo,"tracked.txt"),"before\n");RunGit(repo,"add","tracked.txt");RunGit(repo,"commit","-m","initial");
+    var paths=new AppPaths(Path.Combine(root,"data"));var manager=new WorkspaceManager(paths);var workspace=manager.CreateAsync(repo,"workspace-test","agent/workspace-test",null,null,CancellationToken.None).GetAwaiter().GetResult();File.WriteAllText(Path.Combine(workspace.Path,"tracked.txt"),"after\n");var checkpoint=manager.CheckpointAsync(workspace.WorkspaceId,"before rollback",CancellationToken.None).GetAwaiter().GetResult();File.WriteAllText(Path.Combine(workspace.Path,"tracked.txt"),"changed\n");var rolled=manager.RollbackAsync(workspace.WorkspaceId,checkpoint.CheckpointId,true,false,CancellationToken.None).GetAwaiter().GetResult();Assert(File.ReadAllText(Path.Combine(workspace.Path,"tracked.txt")).Trim()=="before","rollback did not restore checkpoint HEAD");Assert(!rolled.Dirty);var disposed=manager.DisposeAsync(workspace.WorkspaceId,true,CancellationToken.None).GetAwaiter().GetResult();Assert(disposed.State=="DISPOSED");return Task.CompletedTask;
+}
+
+static void RunGit(string cwd, params string[] args)
+{
+    var psi=new System.Diagnostics.ProcessStartInfo("git"){WorkingDirectory=cwd,UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true};foreach(var arg in args)psi.ArgumentList.Add(arg);using var p=System.Diagnostics.Process.Start(psi)!;var output=p.StandardOutput.ReadToEnd()+p.StandardError.ReadToEnd();p.WaitForExit();if(p.ExitCode!=0)throw new Exception($"git {string.Join(' ',args)} failed: {output}");
 }
 
 file sealed class ThrowingValidationCapability : ICapability

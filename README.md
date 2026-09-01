@@ -23,6 +23,8 @@ The current clean-room implementation uses:
 - compact task-oriented Supervisor console
 - manual SEND and experimental AUTO delivery
 - structured native capabilities for files, processes, and Git
+- durable browser-command and ChatGPT Work lifecycle capabilities
+- isolated Git workspaces with checkpoint/rollback semantics
 
 The primary development use case is autonomous engineering work on
 [Frame](https://github.com/mozg4D/frame), but the agent itself is general-purpose.
@@ -78,10 +80,17 @@ Worker execution remains exactly-once per job even though result delivery is bat
 See [docs/PROTOCOL.md](docs/PROTOCOL.md) and
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+The browser/session and multi-Work layer is documented in
+[docs/ORCHESTRATION.md](docs/ORCHESTRATION.md), with the current UI baseline
+in [docs/BASELINE_2026-09-01.md](docs/BASELINE_2026-09-01.md).
+
 ## Development status
 
-This is pre-1.0 software. Browser DOM automation and unattended AUTO behavior are
-still being hardened. The project is evolving rapidly.
+This is pre-1.0 software. Browser DOM automation depends on the current
+ChatGPT product surface and fails closed when selectors or success markers
+change. Native command, session, and workspace state is durable and
+restart-aware; real Chrome/ChatGPT soak validation remains an integration gate
+on a host with the unpacked extension loaded.
 
 ## License
 

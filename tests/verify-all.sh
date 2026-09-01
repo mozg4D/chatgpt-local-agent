@@ -5,6 +5,7 @@ cd "$ROOT"
 node tests/transport-core-tests.mjs
 node tests/extension-tests.mjs
 node tests/background-sim-tests.mjs
+node tests/auto-soak-tests.mjs
 node tests/server-static.mjs
 python tests/schema-verify.py
 python tests/csharp-lex-check.py

@@ -196,5 +196,78 @@
     throw new Error('Submitted result filename did not become visible in user message');
   }
 
-  window.__CLA_V3_ADAPTER__ = { JOB_RE, RESULT_RE, DELIVERY_RE, isGenerating, composerHasDraft, filenameVisibleInComposer, filenameVisibleInUserMessage, assistantMessageFor, lastAssistantMessage, findJobCards, stopMarkerIn, stageText, attachResult, submitAndVerify };
+  function visibleButtons() { return [...document.querySelectorAll('button,[role="button"]')].filter(visibleEnabled); }
+  function textOf(el) { return (el?.innerText || el?.textContent || el?.getAttribute?.('aria-label') || '').replace(/\s+/g,' ').trim(); }
+  async function waitFor(predicate, timeoutMs=15000, intervalMs=100) {
+    const deadline=Date.now()+timeoutMs;
+    while(Date.now()<deadline){if(predicate())return true;await new Promise(r=>setTimeout(r,intervalMs));}
+    return !!predicate();
+  }
+  async function ensureWorkSurface(timeoutMs=15000) {
+    const radio=[...document.querySelectorAll('[role="radio"]')].find(x=>/\bWork\b/i.test(textOf(x)||x.getAttribute('aria-label')||''));
+    if(!radio)throw new Error('ChatGPT Work surface control not found');
+    if(radio.getAttribute('aria-checked')!=='true' && radio.getAttribute('data-state')!=='checked')radio.click();
+    if(!await waitFor(()=>/What should we work on\?/i.test(document.body?.innerText||'')||radio.getAttribute('aria-checked')==='true',timeoutMs))throw new Error('ChatGPT Work surface did not become active');
+  }
+  async function chooseWorkModel(model) {
+    if(!model)return;
+    const wanted=/sol/i.test(model)?/5\.6\s*Sol/i:/terra/i.test(model)?/5\.6\s*Terra/i:/luna/i.test(model)?/5\.6\s*Luna/i:null;
+    if(!wanted)return;
+    let button=visibleButtons().find(x=>wanted.test(textOf(x)) || /Select effort/i.test(textOf(x)));
+    if(!button)throw new Error(`Work model control not found for ${model}`);
+    button.click();
+    const target=await (async()=>{let found=null;await waitFor(()=>{found=[...document.querySelectorAll('[role="menuitemradio"]')].find(x=>wanted.test(textOf(x)));return !!found;},5000);return found;})();
+    if(!target)throw new Error(`Requested Work model is unavailable: ${model}`);
+    target.click();
+  }
+  async function chooseWorkReasoning(reasoning) {
+    if(!reasoning)return;
+    const max=/^(max|highest|xhigh|ultra)$/i.test(String(reasoning));
+    if(!max)return;
+    let effort=visibleButtons().find(x=>/Select effort/i.test(textOf(x)) || /Max$/i.test(textOf(x)) && /Luna|Sol|Terra|5\.5/i.test(textOf(x)));
+    if(!effort)throw new Error('Work reasoning control not found');
+    effort.click();
+    const slider=await (async()=>{let found=null;await waitFor(()=>{found=document.querySelector('[role="slider"]');return !!found;},5000);return found;})();
+    if(!slider)throw new Error('Work reasoning slider not found');
+    slider.focus();
+    try{slider.dispatchEvent(new KeyboardEvent('keydown',{key:'End',code:'End',bubbles:true}));slider.dispatchEvent(new KeyboardEvent('keyup',{key:'End',code:'End',bubbles:true}));}catch{}
+    const ok=await waitFor(()=>/Max(?:,\s*5\s*of\s*5)?/i.test(document.body?.innerText||''),3000);
+    if(!ok)throw new Error('Requested MAX reasoning level was not confirmed by Work UI');
+  }
+  function workSendButton() { return visibleButtons().find(x=>x.getAttribute('aria-label')==='Send prompt' || /Send prompt/i.test(textOf(x)) || /Send message/i.test(textOf(x))); }
+  async function attachFiles(paths, workId) {
+    if(!Array.isArray(paths)||paths.length===0)return;
+    const input=fileInput();if(!input)throw new Error('ChatGPT Work file input not found');
+    const dt=new DataTransfer();
+    for(const path of paths){
+      const response=await new Promise(resolve=>chrome.runtime.sendMessage({type:'CLA_READ_WORK_FILE',workId,path},resolve));
+      if(!response||response.error)throw new Error(response?.error||`Could not read handoff file ${path}`);
+      const raw=atob(response.content_base64||'');const bytes=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+      dt.items.add(new File([bytes],response.name||path.split(/[\\/]/).pop()||'handoff.bin',{type:response.mime||'application/octet-stream'}));
+    }
+    input.files=dt.files;input.dispatchEvent(new Event('change',{bubbles:true}));
+    if(!await waitFor(()=>[...document.querySelectorAll('body *')].some(x=>paths.some(p=>textOf(x).includes(p.split(/[\\/]/).pop()||p))),15000))throw new Error('Work handoff attachments did not become visible');
+  }
+  const WORKER_PREAMBLE=`You are a disposable worker in a larger autonomous engineering loop.\n\nWork only inside the assigned workspace. Do not stop merely because the obvious requested edits are complete; verify aggressively.\n\nBefore finishing, write:\n  <workspace>/.agent/RESULT.md\n  <workspace>/.agent/STATE.json\n\nRESULT.md must contain what you investigated, changes, files/commits, tests actually run and results, performance measurements when relevant, unresolved defects/risks, and a recommended next step. STATE.json must contain status, commit/head, tests, failures, artifacts, and recommended_next_action. Do not claim success if validation was skipped or failed.`;
+  async function startWork(options) {
+    await ensureWorkSurface();
+    await chooseWorkModel(options?.model);
+    await chooseWorkReasoning(options?.reasoning);
+    await attachFiles(options?.handoff_files||[],options?.work_id);
+    if(composerHasDraft())throw new Error('Work composer contains a user draft');
+    const task=options?.goal?`/goal\n\n${WORKER_PREAMBLE}\n\n${options.prompt||''}`:`${WORKER_PREAMBLE}\n\n${options?.prompt||''}`;
+    stageText(task);
+    const button=await (async()=>{let found=null;await waitFor(()=>{found=workSendButton();return !!found;},10000);return found;})();
+    if(!button)throw new Error('ChatGPT Work send control did not become available');
+    button.click();
+    if(!await waitFor(()=>isGenerating()||[...document.querySelectorAll('[data-message-author-role="user"]')].some(x=>textOf(x).includes((options.prompt||'').slice(0,80))),15000))throw new Error('ChatGPT Work task did not start');
+    return {state:'RUNNING',conversation_url:location.origin+location.pathname,model:options?.model||null,reasoning:options?.reasoning||null};
+  }
+  async function sendWorkFollowup(prompt) {
+    if(composerHasDraft())throw new Error('Work composer contains a user draft');
+    stageText(prompt);const button=workSendButton();if(!button)throw new Error('ChatGPT Work send control unavailable');button.click();if(!await waitFor(()=>isGenerating(),10000))throw new Error('ChatGPT Work follow-up did not start');return {state:'RUNNING',conversation_url:location.origin+location.pathname};
+  }
+  async function stopWork() { const stop=document.querySelector('[data-testid="stop-button"],button[aria-label*="Stop generating" i],button[aria-label="Stop"]');if(!stop)throw new Error('ChatGPT Work is not currently generating');stop.click();await waitFor(()=>!isGenerating(),10000);return {state:'STOPPED',conversation_url:location.origin+location.pathname}; }
+
+  window.__CLA_V3_ADAPTER__ = { JOB_RE, RESULT_RE, DELIVERY_RE, isGenerating, composerHasDraft, filenameVisibleInComposer, filenameVisibleInUserMessage, assistantMessageFor, lastAssistantMessage, findJobCards, stopMarkerIn, stageText, attachResult, submitAndVerify, startWork, sendWorkFollowup, stopWork, WORKER_PREAMBLE };
 })();

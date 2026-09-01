@@ -29,7 +29,7 @@ try {
     $armReq.Dispose();$stopReq.Dispose();$stopResp.Dispose()
     Start-Sleep -Milliseconds 100
     $h=Invoke-RestMethod "$Base/health" -TimeoutSec 2
-    if($h.armed -or $h.worker){throw "Iteration $i: STOP lost race (armed=$($h.armed), worker=$($h.worker))"}
+    if($h.armed -or $h.worker){throw "Iteration ${i}: STOP lost race (armed=$($h.armed), worker=$($h.worker))"}
   }
   Write-Host "NATIVE ARM/STOP RACE PASS ($Iterations iterations)" -ForegroundColor Green
 } finally {

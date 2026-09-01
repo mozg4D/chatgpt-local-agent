@@ -10,6 +10,10 @@ public sealed class AppPaths
     public string SpoolDir => Path.Combine(DataRoot, "spool");
     public string ControlDir => Path.Combine(DataRoot, "control");
     public string LogsDir => Path.Combine(DataRoot, "logs");
+    public string BrowserCommandsPath => Path.Combine(ControlDir, "browser-commands.jsonl");
+    public string WorkSessionsPath => Path.Combine(ControlDir, "work-sessions.jsonl");
+    public string WorkspacesPath => Path.Combine(ControlDir, "workspaces.jsonl");
+    public string WorkspaceCheckpointDir => Path.Combine(ControlDir, "workspace-checkpoints");
     public string ControlStatePath => Path.Combine(ControlDir, "supervisor.json");
     public string WorkerLockPath => Path.Combine(ControlDir, "worker.lock");
     public string SupervisorLockPath => Path.Combine(ControlDir, "supervisor.lock");
@@ -30,6 +34,7 @@ public sealed class AppPaths
         Directory.CreateDirectory(SpoolDir);
         Directory.CreateDirectory(ControlDir);
         Directory.CreateDirectory(LogsDir);
+        Directory.CreateDirectory(WorkspaceCheckpointDir);
     }
 
     public string ResultPath(string jobId) => Path.Combine(ResultsDir, $"cla-result--{jobId}.airesult");

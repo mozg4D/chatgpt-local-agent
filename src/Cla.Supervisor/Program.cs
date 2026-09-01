@@ -1,5 +1,6 @@
 using System.Net.Http.Json;
 using System.Text;
+using System.Text.Json;
 using Cla.Shared;
 using Cla.Supervisor;
 
@@ -16,6 +17,9 @@ using var instanceLock = new FileStream(paths.SupervisorLockPath, FileMode.OpenO
 var control = new ControlStateStore(paths);
 var sessions = new SessionManager();
 var heartbeat = new HeartbeatState();
+var orchestration = new OrchestrationServices(paths);
+var browserCommands = orchestration.BrowserCommands;
+var workSessions = orchestration.WorkSessions;
 var worker = new WorkerHost(paths, log);
 var coordinator = new SupervisorCoordinator(control, worker);
 using var consoleViewCts = new CancellationTokenSource();
@@ -156,6 +160,92 @@ app.MapGet("/api/v3/status", async (HttpContext c, CancellationToken ct) =>
     return Results.Ok(new { armed = coordinator.Armed, worker = workerStatus, worker_error = workerError, extension = heartbeat.Snapshot() });
 });
 
+// Browser/session control plane. The extension is the only component allowed to execute these
+// commands against Chrome; the worker only creates durable commands through work capabilities.
+app.MapGet("/api/v3/browser/commands/pending", (HttpContext c, int? limit) =>
+    Auth(c) ? Results.Ok(browserCommands.Pending(limit ?? 16)) : Deny());
+
+app.MapPost("/api/v3/browser/commands/{id}/claim", (HttpContext c, string id, BrowserCommandClaim req) =>
+{
+    if (!Auth(c)) return Deny();
+    try
+    {
+        var command = browserCommands.Claim(id, req.session_id, req.tab_id, req.conversation_url);
+        return command is null ? Results.Json(new { error = "COMMAND_UNAVAILABLE" }, statusCode: 409) : Results.Ok(command);
+    }
+    catch (ProtocolException ex) { return Results.Json(new { error = ex.Code, message = ex.Message }, statusCode: 400); }
+});
+
+app.MapPost("/api/v3/browser/commands/{id}/bind", (HttpContext c, string id, BrowserCommandBind req) =>
+{
+    if (!Auth(c)) return Deny();
+    try
+    {
+        var command = browserCommands.Bind(id, req.session_id, req.tab_id, req.conversation_url);
+        return command is null ? Results.Json(new { error = "COMMAND_UNAVAILABLE" }, statusCode: 409) : Results.Ok(command);
+    }
+    catch (ProtocolException ex) { return Results.Json(new { error = ex.Code, message = ex.Message }, statusCode: 400); }
+});
+
+app.MapPost("/api/v3/browser/commands/{id}/complete", (HttpContext c, string id, BrowserCommandComplete req) =>
+{
+    if (!Auth(c)) return Deny();
+    try
+    {
+        var command = browserCommands.Complete(id, req.session_id, req.result, req.tab_id, req.conversation_url);
+        if (command is not null && command.WorkId is not null) workSessions.MarkFromCommand(command, req.work_state ?? (command.Type == "work.close" ? "CLOSED" : "RUNNING"));
+        return command is null ? Results.Json(new { error = "COMMAND_UNAVAILABLE" }, statusCode: 409) : Results.Ok(command);
+    }
+    catch (ProtocolException ex) { return Results.Json(new { error = ex.Code, message = ex.Message }, statusCode: 400); }
+});
+
+app.MapPost("/api/v3/browser/commands/{id}/fail", (HttpContext c, string id, BrowserCommandFail req) =>
+{
+    if (!Auth(c)) return Deny();
+    try
+    {
+        var command = browserCommands.Fail(id, req.session_id, req.error ?? "Browser command failed.", req.retryable);
+        if (command is not null && command.WorkId is not null) workSessions.MarkFromCommand(command, req.retryable ? "UNKNOWN" : "FAILED", req.error);
+        return command is null ? Results.Json(new { error = "COMMAND_UNAVAILABLE" }, statusCode: 409) : Results.Ok(command);
+    }
+    catch (ProtocolException ex) { return Results.Json(new { error = ex.Code, message = ex.Message }, statusCode: 400); }
+});
+
+app.MapPost("/api/v3/browser/commands/reconcile", (HttpContext c, BrowserCommandReconcile req) =>
+{
+    if (!Auth(c)) return Deny();
+    try { return Results.Ok(new { ok = true, interrupted = browserCommands.ReconcileForSession(req.session_id) }); }
+    catch (ProtocolException ex) { return Results.Json(new { error = ex.Code, message = ex.Message }, statusCode: 400); }
+});
+
+app.MapGet("/api/v3/work", (HttpContext c) => Auth(c) ? Results.Ok(workSessions.Snapshot()) : Deny());
+app.MapGet("/api/v3/work/{id}", (HttpContext c, string id) =>
+{
+    if (!Auth(c)) return Deny(); var work = workSessions.Get(id); return work is null ? Results.NotFound() : Results.Ok(work);
+});
+
+app.MapPost("/api/v3/work/{id}/report", (HttpContext c, string id, WorkReport req) =>
+{
+    if (!Auth(c)) return Deny();
+    var work = workSessions.Report(id, req.state, req.tab_id, req.conversation_url, req.result_path, req.error);
+    return work is null ? Results.NotFound() : Results.Ok(work);
+});
+
+app.MapPost("/api/v3/work/files/read", (HttpContext c, WorkFileRead req) =>
+{
+    if (!Auth(c)) return Deny();
+    var work = workSessions.Get(req.work_id);
+    if (work is null || !work.HandoffFiles.Contains(req.path, StringComparer.OrdinalIgnoreCase)) return Results.Json(new { error = "FILE_NOT_AUTHORIZED" }, statusCode: 403);
+    try
+    {
+        var path = Path.GetFullPath(req.path); var info = new FileInfo(path);
+        if (!info.Exists) return Results.NotFound(); if (info.Length > 16 * 1024 * 1024) return Results.Json(new { error = "FILE_TOO_LARGE" }, statusCode: 413);
+        var bytes = File.ReadAllBytes(path); return Results.Ok(new { name = info.Name, mime = "application/octet-stream", size_bytes = bytes.LongLength, content_base64 = Convert.ToBase64String(bytes) });
+    }
+    catch (IOException ex) { return Results.Json(new { error = "FILE_READ_FAILED", message = ex.Message }, statusCode: 400); }
+    catch (UnauthorizedAccessException ex) { return Results.Json(new { error = "FILE_READ_FAILED", message = ex.Message }, statusCode: 403); }
+});
+
 app.MapPost("/api/v3/jobs/download-complete", async (HttpContext c, DownloadComplete req, CancellationToken ct) =>
 {
     if (!Auth(c)) return Deny();
@@ -221,3 +311,10 @@ record DownloadComplete(string job_id, long download_id, string path, string? ch
 record DeliveryClaim(string session_id, long lease_ms);
 record DeliveryAck(string session_id, bool visible_proof);
 record DeliveryRelease(string session_id);
+record BrowserCommandClaim(string session_id, int? tab_id, string? conversation_url);
+record BrowserCommandBind(string session_id, int? tab_id, string? conversation_url);
+record BrowserCommandComplete(string session_id, JsonElement? result, int? tab_id, string? conversation_url, string? work_state);
+record BrowserCommandFail(string session_id, string? error, bool retryable);
+record BrowserCommandReconcile(string session_id);
+record WorkReport(string state, int? tab_id, string? conversation_url, string? result_path, string? error);
+record WorkFileRead(string work_id, string path);

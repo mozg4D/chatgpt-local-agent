@@ -153,6 +153,18 @@ Complex PowerShell/CMD/JS should normally be written to a `.ps1`, `.cmd` or `.mj
 
 Browser/CDP, Frame protocol, HWND/input, checkpoint/rollback and self-update are deliberately later capability modules behind the same registry.
 
+The first orchestration modules now sit behind that same registry without
+changing the v3 envelope or ledger:
+
+- `work.spawn/status/send/wait/collect/stop/close` create and supervise fresh
+  ChatGPT Work sessions through the authenticated durable browser command plane;
+- `workspace.create/status/diff/checkpoint/rollback/dispose` manage isolated Git
+  worktrees and explicit recovery checkpoints.
+
+Every browser side effect has a durable command idempotency key and every Work
+session has a durable `work_id`. The extension is the only Chrome controller;
+the worker never receives browser credentials or directly automates the browser.
+
 ## 8. Batched result delivery (Transport v3.1)
 
 Execution remains exactly-once **per job**. Batch delivery does not merge execution identities, ledgers, timeouts, or replay protection.

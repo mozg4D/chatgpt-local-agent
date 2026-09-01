@@ -143,3 +143,25 @@ Dev mode -> Load unpacked
 ```
 
 All routine diagnostics go to rotating log files. Below the extension line the console displays jobs. Normal jobs should provide `metadata.title`; while running the same console row is updated with progress/action, then finalized in-place as `SUCCESS` or `FAIL`.
+
+## Browser/session orchestration plane
+
+The v3.1 transport remains the only assistant-to-machine job transport. The
+additional browser plane is a durable semantic command registry stored under
+`control/browser-commands.jsonl`. `work.*` capabilities create commands in the
+worker process; the public supervisor exposes authenticated pending/claim/bind/
+complete/fail/reconcile endpoints; and the MV3 background worker is the only
+component that creates tabs or invokes content scripts. Each command has a
+stable idempotency key, a short claim lease, a persisted tab/conversation
+binding, and a retryable `INTERRUPTED` state. Extension restart reconciliation
+immediately releases commands owned by the old extension session.
+
+The Work registry is stored separately in `control/work-sessions.jsonl` and is
+updated by the supervisor whenever a browser command or content script reports
+activity. The public normalized states are `CREATING`, `RUNNING`,
+`WAITING_FOR_USER`, `COMPLETED`, `FAILED`, `STOPPED`, `CLOSED`, and `UNKNOWN`.
+
+For Git repositories, `workspace.create` uses a separate worktree and branch;
+checkpoint and rollback records are durable and explicit. Worker branches are
+never merged automatically. See [ORCHESTRATION.md](ORCHESTRATION.md) for the
+operator runbook and current ChatGPT UI observations.

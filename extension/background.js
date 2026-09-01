@@ -6,7 +6,11 @@ import {
 
 const BASE = 'http://127.0.0.1:17372';
 const RECOVERY_ALARM = 'cla-v3-download-recovery';
+const COMMAND_ALARM = 'cla-v3-browser-command-poll';
 let sessionToken = null;
+const commandSessionId = 'extension-' + crypto.randomUUID();
+let commandPolling = false;
+const commandBusy = new Set();
 let floodSerial = Promise.resolve();
 let mutationSerial = Promise.resolve();
 
@@ -33,7 +37,7 @@ async function json(path, options={}) {
   if(!r.ok){const e=new Error(data?.error||data?.message||`HTTP ${r.status}`);e.status=r.status;e.code=data?.error||null;e.data=data;throw e;}
   return data;
 }
-async function storageState() { return await chrome.storage.local.get(['intake','auto','clickGate']); }
+async function storageState() { return await chrome.storage.local.get(['intake','auto','clickGate','spawnIntents']); }
 function serializeMutation(fn) {
   const p=mutationSerial.then(fn,fn); mutationSerial=p.then(()=>undefined,()=>undefined); return p;
 }
@@ -181,6 +185,79 @@ chrome.runtime.onStartup.addListener(()=>{ensureRecoveryAlarm().then(recoverDown
 chrome.runtime.onInstalled.addListener(()=>{ensureRecoveryAlarm().then(recoverDownloads).catch(()=>{});});
 ensureRecoveryAlarm().then(recoverDownloads).catch(()=>{});
 
+async function ensureCommandAlarm(){
+  const existing=await chrome.alarms.get(COMMAND_ALARM);
+  if(!existing){try{await chrome.alarms.create(COMMAND_ALARM,{periodInMinutes:0.25,persistAcrossSessions:true});}catch{await chrome.alarms.create(COMMAND_ALARM,{periodInMinutes:0.25});}}
+}
+
+async function spawnIntentState(){
+  const s=await chrome.storage.local.get(['spawnIntents']);
+  return s.spawnIntents&&typeof s.spawnIntents==='object'?s.spawnIntents:{};
+}
+async function putSpawnIntent(commandId,patch){
+  const all=await spawnIntentState();all[commandId]={...(all[commandId]||{}),...patch,updatedAt:Date.now()};await chrome.storage.local.set({spawnIntents:all});return all[commandId];
+}
+async function clearSpawnIntent(commandId){const all=await spawnIntentState();if(Object.hasOwn(all,commandId)){delete all[commandId];await chrome.storage.local.set({spawnIntents:all});}}
+async function findSpawnTab(commandId){
+  const all=await spawnIntentState();const intent=all[commandId];
+  if(Number.isInteger(intent?.tabId)){try{return await chrome.tabs.get(intent.tabId);}catch{}}
+  // tabs permission is intentional: it lets the extension reconcile a tab created just before a
+  // service-worker crash. The command marker is ephemeral and contains no account/session data.
+  try{const tabs=await chrome.tabs.query({url:['https://chatgpt.com/*','https://chat.openai.com/*']});return tabs.find(t=>String(t.url||'').includes(`cla_work=${encodeURIComponent(commandId)}`))||null;}catch{return null;}
+}
+async function getCommandTab(command){
+  let tab=await findSpawnTab(command.command_id);
+  if(tab)return tab;
+  await putSpawnIntent(command.command_id,{phase:'CREATING',commandId:command.command_id,idempotencyKey:command.idempotency_key});
+  tab=await chrome.tabs.create({url:`https://chatgpt.com/?cla_work=${encodeURIComponent(command.command_id)}`});
+  await putSpawnIntent(command.command_id,{phase:'CREATED',tabId:tab.id,commandId:command.command_id,idempotencyKey:command.idempotency_key});
+  return tab;
+}
+async function commandJson(path,options={}){return json(path,options);}
+async function completeBrowserCommand(command,tab,response){
+  const workState=response?.state||response?.work_state||null;
+  const result=response?.result?response.result:{ok:true,state:workState,tab_id:tab?.id??null,conversation_url:response?.conversation_url||null};
+  const done=await commandJson(`/api/v3/browser/commands/${encodeURIComponent(command.command_id)}/complete`,{method:'POST',body:JSON.stringify({session_id:commandSessionId,result,tab_id:tab?.id??null,conversation_url:response?.conversation_url||null,work_state:workState})});
+  if(command.type==='work.spawn')await putSpawnIntent(command.command_id,{tabId:tab?.id??null,phase:'RUNNING',workId:command.work_id});
+  if(command.type==='work.close'&&Number.isInteger(tab?.id)){try{await chrome.tabs.remove(tab.id);}catch{}await clearSpawnIntent(command.command_id);}
+  return done;
+}
+async function dispatchBrowserCommand(command){
+  if(!command?.command_id||commandBusy.has(command.command_id))return;
+  commandBusy.add(command.command_id);
+  let tab=null;
+  try{
+    tab=command.type==='work.spawn'?await getCommandTab(command):Number.isInteger(command.tab_id)?await chrome.tabs.get(command.tab_id):null;
+    if(!tab)throw new Error('target tab is unavailable');
+    const claimed=await commandJson(`/api/v3/browser/commands/${encodeURIComponent(command.command_id)}/claim`,{method:'POST',body:JSON.stringify({session_id:commandSessionId,tab_id:tab.id,conversation_url:tab.url||null})});
+    if(!claimed||claimed.error)return;
+    await commandJson(`/api/v3/browser/commands/${encodeURIComponent(command.command_id)}/bind`,{method:'POST',body:JSON.stringify({session_id:commandSessionId,tab_id:tab.id,conversation_url:tab.url||null})});
+    const response=await new Promise((resolve,reject)=>chrome.tabs.sendMessage(tab.id,{type:'CLA_WORK_COMMAND',command},r=>{const e=chrome.runtime.lastError;if(e)reject(new Error(e.message));else resolve(r||{});}));
+    if(response?.ok===false)throw new Error(response.error||'content adapter rejected Work command');
+    await completeBrowserCommand(command,tab,response);
+  }catch(e){
+    try{await commandJson(`/api/v3/browser/commands/${encodeURIComponent(command.command_id)}/fail`,{method:'POST',body:JSON.stringify({session_id:commandSessionId,error:String(e),retryable:true})});}catch{}
+  }finally{commandBusy.delete(command.command_id);}
+}
+async function restoreKnownWorkTabs(){
+  try{
+    const raw=await commandJson('/api/v3/work');const works=Array.isArray(raw)?raw:[];
+    for(const work of works){
+      if(!Number.isInteger(work.tab_id)||['CLOSED','STOPPED','FAILED'].includes(work.state))continue;
+      try{await new Promise(resolve=>chrome.tabs.sendMessage(work.tab_id,{type:'CLA_WORK_RESTORE',workId:work.work_id},()=>{void chrome.runtime.lastError;resolve();}));}catch{}
+    }
+  }catch{}
+}
+async function pollBrowserCommands(){
+  if(commandPolling)return;commandPolling=true;
+  try{const raw=await commandJson('/api/v3/browser/commands/pending?limit=16');const commands=Array.isArray(raw)?raw:(Array.isArray(raw?.items)?raw.items:[]);for(const command of commands)await dispatchBrowserCommand(command);await restoreKnownWorkTabs();}catch{}finally{commandPolling=false;}
+}
+async function reconcileBrowserCommands(){try{await commandJson('/api/v3/browser/commands/reconcile',{method:'POST',body:JSON.stringify({session_id:commandSessionId})});}catch{}}
+chrome.alarms.onAlarm.addListener(a=>{if(a.name===COMMAND_ALARM)pollBrowserCommands().catch(()=>{});});
+chrome.runtime.onStartup.addListener(()=>{ensureCommandAlarm().then(reconcileBrowserCommands).then(pollBrowserCommands).catch(()=>{});});
+chrome.runtime.onInstalled.addListener(()=>{ensureCommandAlarm().then(reconcileBrowserCommands).then(pollBrowserCommands).catch(()=>{});});
+ensureCommandAlarm().then(reconcileBrowserCommands).then(pollBrowserCommands).catch(()=>{});
+
 function reserveAutoSend(){
   const run=async()=>{const s=await chrome.storage.local.get(['autoFlood']);const now=Date.now();const hist=(Array.isArray(s.autoFlood)?s.autoFlood:[]).filter(t=>Number.isFinite(t)&&now-t<60000);if(hist.length>=3){await chrome.storage.local.set({autoFlood:hist});return {ok:false,paused:true};}hist.push(now);await chrome.storage.local.set({autoFlood:hist});return {ok:true,count:hist.length};};
   const p=floodSerial.then(run,run);floodSerial=p.then(()=>undefined,()=>undefined);return p;
@@ -221,6 +298,8 @@ chrome.runtime.onMessage.addListener((msg,sender,sendResponse)=>{(async()=>{
   if(msg.type==='CLA_HEARTBEAT') { try{sendResponse(await json('/api/v3/heartbeat',{method:'POST',body:JSON.stringify({url:msg.url||null})}));}catch(e){sendResponse({error:String(e)});}return; }
   if(msg.type==='CLA_STATUS') { try{sendResponse(await json('/api/v3/status'));}catch(e){sendResponse({error:String(e)});}return; }
   if(msg.type==='CLA_AUTO_SEND_PERMIT') { try{sendResponse(await reserveAutoSend());}catch(e){sendResponse({error:String(e)});}return; }
+  if(msg.type==='CLA_WORK_REPORT') { try{sendResponse(await json(`/api/v3/work/${encodeURIComponent(msg.workId)}/report`,{method:'POST',body:JSON.stringify({state:msg.state,tab_id:sender.tab?.id??msg.tabId??null,conversation_url:msg.conversationUrl||sender.tab?.url||null,result_path:msg.resultPath||null,error:msg.error||null})}));}catch(e){sendResponse({error:String(e)});}return; }
+  if(msg.type==='CLA_READ_WORK_FILE') { try{sendResponse(await json('/api/v3/work/files/read',{method:'POST',body:JSON.stringify({work_id:msg.workId,path:msg.path})}));}catch(e){sendResponse({error:String(e)});}return; }
   if(msg.type==='CLA_DELIVERABLE') { try{const raw=await json('/api/v3/results/deliverable');const items=Array.isArray(raw)?raw:(Array.isArray(raw?.value)?raw.value:(Array.isArray(raw?.Value)?raw.Value:(Array.isArray(raw?.items)?raw.items:[])));sendResponse({items});}catch(e){sendResponse({error:String(e)});}return; }
   if(msg.type==='CLA_CLAIM_RESULT') {
     let claimed=false;
