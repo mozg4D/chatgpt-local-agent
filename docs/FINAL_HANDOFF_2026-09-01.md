@@ -1,8 +1,8 @@
 # ChatGPT Local Agent — final implementation handoff
 
-**Date:** 2026-09-01  
+**Date:** 2026-09-02
 **Baseline:** `07f4b0a78c68e3d7abff35f4e5f2baa9abcd8f24`  
-**Implementation commit:** `df3518b` (`Add durable Work orchestration and workspace lifecycle`)  
+**Implementation commits:** `d93ccac` (`Add durable Work orchestration and workspace lifecycle`), `90356ad` (`Harden Work command delivery and lifecycle`)
 **Scope:** implementation of `CHATGPT_LOCAL_AGENT_COMPLETION_HANDOFF_2026-09-01.md`
 
 ## Current status
@@ -14,12 +14,12 @@ The generic orchestration implementation is complete and locally verified:
 | Transport v3.1 invariants | PASS | Existing transport, ledger, delivery, STOP and restart tests remain green |
 | Unattended AUTO state machine | PASS in simulated fault soak | 100 randomized cycles; zero duplicate execution/delivery, loss, corruption or draft overwrite |
 | Browser command plane | PASS locally | Durable idempotent command journal, leases, bind/complete/fail and restart reconciliation |
-| Work lifecycle | PASS locally | `work.spawn/status/send/wait/collect/stop/close`, durable registry, max three active sessions |
+| Work lifecycle | PASS locally + live proof | `work.spawn/status/send/wait/collect/stop/close`, durable registry, max three active sessions; standalone Luna spawn/close and 15 sequential live jobs completed |
 | Workspace isolation | PASS locally | Git worktrees, checkpoint, explicit rollback/dispose confirmation, no silent discard |
 | Result contract | PASS locally | `.agent/RESULT.md` and `.agent/STATE.json` required by `work.collect` |
 | Extension recovery | PASS statically/simulated | MV3 alarm polling, restore/report handlers, delivery state machine |
 | Documentation | PASS | Architecture, protocol, baseline and orchestration runbooks updated |
-| Real Chrome/ChatGPT Work soak | BLOCKED externally | See below |
+| Real Chrome/ChatGPT Work acceptance | PARTIAL; rate-limited externally | 15 sequential fresh jobs completed and closed; further UI requests hit ChatGPT's explicit “Too many requests” gate |
 
 ## Implemented surface
 
@@ -37,7 +37,7 @@ All commands were run from the repository root on Windows after installing the p
 
 ```text
 transport-core              16/16 PASS
-extension/static            70/70 PASS
+extension/static            79/79 PASS
 background simulation       10/10 PASS
 auto-soak                   100 cycles PASS
 server/static               57/57 PASS
@@ -54,18 +54,19 @@ package verification       PASS
 
 The full bootstrap build completed successfully and produced `out/ChatGPT Local Agent v3`.
 
+The freshly built package was installed to `C:\Users\mozg4\AppData\Local\Programs\ChatGPT Local Agent v3`; Supervisor was restarted and `/health` returned protocol 3 healthy. The unpacked extension loaded for live validation was `C:\Users\mozg4\Downloads\ChatGPTLocalAgent`, extension id `omcchndkaphjbidejhlgpmkofhbcfanj`, version `0.2.0`. Source, loaded-extension, and packaged hashes matched for `background.js`, `chatgpt-adapter.js`, and `content.js`.
+
 ## Live-validation boundary
 
-The connected Chrome profile was inspected on 2026-09-01. The current ChatGPT Work UI exposed the expected Work surface, model menu and MAX reasoning control, and those selectors are recorded in `docs/BASELINE_2026-09-01.md`.
+The connected Chrome profile was loaded with the unpacked extension and the current Work surface was observed on 2026-09-02. The live UI exposed `What should we work on?`, `5.6 Luna Max`, and the extension `ARMED` strip. The adapter now waits for these controls and treats the observed Luna/MAX default as already selected, avoiding a transient nested-selector race.
 
-No real prompt was sent and no file was uploaded during this handoff. The connected Chrome session had no loaded copy of this unpacked extension. Loading it would require navigating to `chrome://extensions/`, but the available browser-control surface rejected that URL under its security policy. The policy also prohibits bypassing the rejection through another browser-control surface. Therefore these requirements are not honestly claimed as passed:
+Live evidence:
 
-- 20 sequential real fresh Work sessions;
-- repeated three-worker real parallel rounds;
-- real Chrome/extension/supervisor restart fault injection;
-- multi-hour or 24-hour real ChatGPT Work soak.
+- standalone proof: `work.spawn` job `live-spawn-20260902-0220` completed as Work `work-127dde9b346a44a4bc8dfe92740d01f4`; the child visibly answered `CHILD_WORK_LUNA_OK — использована модель 5.6 Luna`; the independent `work.close` job also completed and the registry ended `CLOSED`;
+- sequential proof: jobs `live-seq-01` through `live-seq-15` each created a fresh Work tab, completed with model `gpt-5.6-luna`, and ended `CLOSED`; UI markers were directly observed for 13 of those runs plus the standalone proof. `live-seq-16` completed at the local job layer but its UI marker was deliberately not counted; `live-seq-17` encountered the product rate-limit page and was cleaned up as an explicit blocked diagnostic;
+- no duplicate Work idempotency keys, durable result loss, or cross-tab misrouting was observed in the completed runs.
 
-This is an external environment/product-control blocker, not a silent implementation assumption. The code and simulated/native acceptance coverage are in place for the live gate once an authorized Chrome environment can load the unpacked extension.
+The remaining live gates are not claimed as passed: 20 fully UI-proven sequential sessions, repeated three-worker parallel rounds with isolated workspaces, browser/extension restart injection during live Work, and multi-hour/24-hour soak. During the 17th live attempt ChatGPT displayed its own `Too many requests` page instructing the operator to wait; this is a genuine account/product rate limit, not a local runtime failure. The local runtime was left with no active Work sessions from the acceptance run.
 
 ## Runbook
 
@@ -90,7 +91,8 @@ Restarting the supervisor reloads the durable journals. Restarting/reloading the
 
 ## Known risks and next work
 
-- ChatGPT may change Work/model/reasoning DOM structure or wording. The adapter fails closed when required controls are not observable; update selectors only after a new UI audit.
+- ChatGPT may change Work/model/reasoning DOM structure or wording. The adapter fails closed when required controls are not observable; current observed selectors are the Work radio/heading, composer model button `5.6 Luna Max`, and the `ARMED` strip. Update selectors only after a new UI audit.
+- ChatGPT account throttling can prevent repeated live Work acceptance. Resume after the product rate-limit window clears; do not interpret a rate-limit page as a successful Work result.
 - A Work tab paused for sign-in, CAPTCHA, quota, or an unexpected product dialog is reported as waiting/unknown/failure and requires environment remediation.
 - Frame-specific `window.frameAI` integration is intentionally not hard-coded into the generic runtime and remains the next product-specific milestone.
-- The real Chrome live gate and long-duration soak remain the only acceptance items not executed in this environment.
+- The remaining real Chrome gates are the full 20-run UI-proof target, parallel isolated-workspace rounds, restart/fault injection, and long-duration soak. Native/static coverage and the completed live subset are in place for continuation after the account throttle clears.
